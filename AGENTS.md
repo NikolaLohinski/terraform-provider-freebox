@@ -46,6 +46,24 @@ public docs:
    proves internal consistency, not that the modeled API shape matches a
    real box.
 
+## Build and test commands
+
+- `go build ./...` and `go vet ./...` are safe and fast.
+- Do NOT run a bare `go test ./...` or `go test ./internal/...`. All of
+  this repo's tests live in a single Go package (`internal`), so either
+  invocation also runs `TestProvider` in `internal/suite_test.go`, which
+  registers a Ginkgo acceptance suite requiring a live, credentialed
+  Freebox (`FREEBOX_TOKEN` env var, plus `FREEBOX_ENDPOINT`/`FREEBOX_VERSION`/
+  `FREEBOX_APP_ID`) and does real network calls, some with `Eventually`
+  waits of 1-5 minutes. Without a reachable, credentialed Freebox this
+  fails slowly or hangs rather than failing fast.
+- Scope test runs to skip it, e.g.:
+  ```
+  go test ./internal/... -run 'TestYourFunctionName|TestAnotherOne'
+  ```
+  Any `-run` pattern that doesn't match `TestProvider` avoids executing
+  Ginkgo's `BeforeSuite` entirely.
+
 ## Supported API version isn't stated anywhere visible
 
 Today there's no visible, explicit statement of which Freebox API version
