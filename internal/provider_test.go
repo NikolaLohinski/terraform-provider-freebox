@@ -13,6 +13,7 @@ import (
 	"github.com/onsi/gomega/ghttp"
 
 	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
 )
 
 var _ = Context("provider freebox", func() {
@@ -38,6 +39,13 @@ var _ = Context("provider freebox", func() {
 				}
 			}, key, prev, hadPrev)
 		}
+	})
+	Context("when NewProviderWithClient is called with a nil client", func() {
+		It("should panic immediately", func() {
+			Expect(func() {
+				internal.NewProviderWithClient("test", nil)
+			}).To(PanicWith("NewProviderWithClient: client must not be nil"))
+		})
 	})
 	Context("when the endpoint is invalid", func() {
 		It("should fail to initialize the provider", func() {

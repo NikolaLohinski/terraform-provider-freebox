@@ -170,8 +170,12 @@ func NewProvider(version string) func() provider.Provider {
 
 // NewProviderWithClient returns a provider constructor that injects c into
 // every resource and data source during Configure, bypassing live Freebox
-// client initialization. Intended for tests.
+// client initialization. Intended for tests. It panics if c is nil.
 func NewProviderWithClient(version string, c client.Client) func() provider.Provider {
+	if c == nil {
+		panic("NewProviderWithClient: client must not be nil")
+	}
+
 	return func() provider.Provider {
 		return &freeboxProvider{
 			version: version,
