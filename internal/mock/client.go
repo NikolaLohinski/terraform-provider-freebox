@@ -63,13 +63,14 @@ type Client struct {
 	virtualDiskTasks map[int64]types.VirtualMachineDiskTask
 
 	// Filesystem, hashing, downloads, and uploads state.
-	fsEntries       map[string]*fsEntry
-	fsTasks         map[int64]types.FileSystemTask
-	hashResults     map[int64]string
-	downloadConfig  types.DownloadConfiguration
-	downloadTasks   map[int64]*downloadEntry
-	downloadURLData map[string][]byte
-	uploadTasks     map[int64]*uploadEntry
+	fsEntries         map[string]*fsEntry
+	fsTasks           map[int64]types.FileSystemTask
+	hashResults       map[int64]string
+	downloadConfig    types.DownloadConfiguration
+	downloadTasks     map[int64]*downloadEntry
+	downloadURLData   map[string][]byte
+	downloadURLHashes map[string]map[types.HashType]string
+	uploadTasks       map[int64]*uploadEntry
 
 	// VPN state.
 	vpnServers map[types.VPNServerID]types.VPNServerConfig
@@ -197,9 +198,10 @@ func New() *Client {
 				CryptoSupport: types.DlBtCryptoSupportAllowed,
 			},
 		},
-		downloadTasks:   make(map[int64]*downloadEntry),
-		downloadURLData: make(map[string][]byte),
-		uploadTasks:     make(map[int64]*uploadEntry),
+		downloadTasks:     make(map[int64]*downloadEntry),
+		downloadURLData:   make(map[string][]byte),
+		downloadURLHashes: make(map[string]map[types.HashType]string),
+		uploadTasks:       make(map[int64]*uploadEntry),
 		vpnServers: map[types.VPNServerID]types.VPNServerConfig{
 			types.VPNServerIDPPTP: {
 				ID:       types.VPNServerIDPPTP,

@@ -26,6 +26,7 @@ type fsEntry struct {
 	contentType string
 	modTime     uint64
 	hidden      bool
+	hashes      map[types.HashType]string
 }
 
 // normalizeFSKey converts any Freebox path (with or without leading/trailing
@@ -478,6 +479,9 @@ func (c *Client) copySubtreeLocked(srcKey, dstKey string) {
 			cp.content = make([]byte, len(e.content))
 			copy(cp.content, e.content)
 		}
+		if e.hashes != nil {
+			cp.hashes = cloneHashes(e.hashes)
+		}
 		return cp
 	}
 
@@ -563,8 +567,13 @@ func (c *Client) AddHashFileTask(ctx context.Context, payload types.HashPayload)
 		return cloneFSTask(task), nil
 	}
 
-	_, _ = h.Write(entry.content)
-	digest := hex.EncodeToString(h.Sum(nil))
+	var digest string
+	if override, ok := entry.hashes[payload.HashType]; ok && override != "" {
+		digest = override
+	} else {
+		_, _ = h.Write(entry.content)
+		digest = hex.EncodeToString(h.Sum(nil))
+	}
 
 	task.TotalBytes = int64(len(entry.content))
 	task.TotalBytesDone = int64(len(entry.content))

@@ -163,6 +163,7 @@ func (c *Client) AddDownloadTask(ctx context.Context, request types.DownloadRequ
 		if !ok {
 			content = []byte("mock-download-content:" + rawURL)
 		}
+		urlHashes := c.downloadURLHashes[rawURL]
 
 		filename := request.Filename
 		if filename == "" {
@@ -172,7 +173,7 @@ func (c *Client) AddDownloadTask(ctx context.Context, request types.DownloadRequ
 			taskName = filename
 		}
 
-		if request.Hash != "" && !verifyDownloadHash(request.Hash, content) {
+		if request.Hash != "" && !verifyDownloadHash(request.Hash, content, urlHashes) {
 			c.downloadTasks[taskID] = &downloadEntry{
 				task: types.DownloadTask{
 					ID:                taskID,
@@ -191,6 +192,9 @@ func (c *Client) AddDownloadTask(ctx context.Context, request types.DownloadRequ
 
 		fileKey := joinFSKey(downloadDir, filename)
 		c.writeFileLocked(fileKey, content, detectContentType(filename))
+		if len(urlHashes) > 0 {
+			c.fsEntries[fileKey].hashes = cloneHashes(urlHashes)
+		}
 		fileKeys = append(fileKeys, fileKey)
 		totalSize += int64(len(content))
 	}
@@ -294,7 +298,7 @@ func filenameFromURL(rawURL string) string {
 	return "download"
 }
 
-func verifyDownloadHash(spec string, content []byte) bool {
+func verifyDownloadHash(spec string, content []byte, overrides map[types.HashType]string) bool {
 	parts := strings.SplitN(spec, ":", 2)
 	if len(parts) != 2 {
 		return false
@@ -303,18 +307,29 @@ func verifyDownloadHash(spec string, content []byte) bool {
 	algo := strings.ToLower(strings.TrimSpace(parts[0]))
 	expected := strings.ToLower(strings.TrimSpace(parts[1]))
 
-	var h hash.Hash
+	var (
+		hashType types.HashType
+		h        hash.Hash
+	)
 	switch algo {
 	case "md5":
+		hashType = types.HashTypeMD5
 		h = md5.New()
 	case "sha1":
+		hashType = types.HashTypeSHA1
 		h = sha1.New()
 	case "sha256":
+		hashType = types.HashTypeSHA256
 		h = sha256.New()
 	case "sha512":
+		hashType = types.HashTypeSHA512
 		h = sha512.New()
 	default:
 		return false
+	}
+
+	if override, ok := overrides[hashType]; ok && override != "" {
+		return override == expected
 	}
 
 	_, _ = h.Write(content)

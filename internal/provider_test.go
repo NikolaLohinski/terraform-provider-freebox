@@ -6,7 +6,10 @@ import (
 	"regexp"
 
 	"github.com/MakeNowJust/heredoc"
+	"github.com/hashicorp/terraform-plugin-framework/providerserver"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/nikolalohinski/terraform-provider-freebox/internal"
 	"github.com/onsi/gomega/ghttp"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -14,18 +17,33 @@ import (
 
 var _ = Context("provider freebox", func() {
 	var (
-		server   *ghttp.Server
-		endpoint = new(string)
+		server                *ghttp.Server
+		endpoint              = new(string)
+		httpProviderFactories = map[string]func() (tfprotov6.ProviderServer, error){
+			"freebox": providerserver.NewProtocol6WithError(internal.NewProvider("test")()),
+		}
 	)
 	BeforeEach(func() {
 		server = ghttp.NewServer()
+		DeferCleanup(server.Close)
 		*endpoint = server.Addr()
+
+		for _, key := range []string{"FREEBOX_ENDPOINT", "FREEBOX_VERSION", "FREEBOX_APP_ID", "FREEBOX_TOKEN"} {
+			prev, hadPrev := os.LookupEnv(key)
+			DeferCleanup(func(k, v string, existed bool) {
+				if existed {
+					_ = os.Setenv(k, v)
+				} else {
+					_ = os.Unsetenv(k)
+				}
+			}, key, prev, hadPrev)
+		}
 	})
 	Context("when the endpoint is invalid", func() {
 		It("should fail to initialize the provider", func() {
 			resource.Test(GinkgoT(), resource.TestCase{
 				IsUnitTest:               true,
-				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				ProtoV6ProviderFactories: httpProviderFactories,
 				Steps: []resource.TestStep{
 					{
 						Config: heredoc.Doc(`
@@ -75,7 +93,7 @@ var _ = Context("provider freebox", func() {
 		It("should run successfully", func() {
 			resource.Test(GinkgoT(), resource.TestCase{
 				IsUnitTest:               true,
-				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				ProtoV6ProviderFactories: httpProviderFactories,
 				Steps: []resource.TestStep{
 					{
 						Config: heredoc.Doc(`
@@ -130,7 +148,7 @@ var _ = Context("provider freebox", func() {
 		It("should run successfully", func() {
 			resource.Test(GinkgoT(), resource.TestCase{
 				IsUnitTest:               true,
-				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				ProtoV6ProviderFactories: httpProviderFactories,
 				Steps: []resource.TestStep{
 					{
 						Config: heredoc.Doc(`

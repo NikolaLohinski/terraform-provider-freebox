@@ -25,7 +25,7 @@ var _ = Describe(`resource "freebox_virtual_machine_power" { ... }`, func() {
 	)
 
 	BeforeEach(func(ctx SpecContext) {
-		splitName := strings.Split(("test-" + uuid.New().String())[:30], "-")
+		splitName := strings.Split(("test-" + uuid.New().String())[:27], "-")
 		vmResourceName = strings.Join(splitName[:len(splitName)-1], "-") + "-vm"
 		powerResourceName = strings.Join(splitName[:len(splitName)-1], "-") + "-power"
 		powerState = types.RunningStatus
@@ -48,6 +48,10 @@ var _ = Describe(`resource "freebox_virtual_machine_power" { ... }`, func() {
 				timeouts = {
 					kill       = "500ms"
 					networking = "0s"
+				}
+
+				lifecycle {
+					ignore_changes = [status]
 				}
 			}
 
@@ -190,16 +194,36 @@ var _ = Describe(`resource "freebox_virtual_machine_power" { ... }`, func() {
 
 	Context("import and delete", func() {
 		It("should import from the virtual machine identifier", func(ctx SpecContext) {
+			vmOnlyConfig := providerBlock + `
+				resource "freebox_virtual_machine" "` + vmResourceName + `" {
+					vcpus     = 1
+					memory    = 300
+					name      = "` + vmResourceName + `"
+					disk_type = "` + diskType + `"
+					disk_path = "` + existingDisk.filepath + `"
+					status    = "running"
+
+					enable_cloudinit   = false
+					cloudinit_hostname = null
+					cloudinit_userdata = null
+
+					timeouts = {
+						kill       = "500ms"
+						networking = "0s"
+					}
+				}
+			`
+
 			resource.UnitTest(GinkgoT(), resource.TestCase{
 				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 				Steps: []resource.TestStep{
 					{
-						Config: initialConfig,
+						Config: vmOnlyConfig,
 					},
 					{
-						Config:        initialConfig,
-						ResourceName:  "freebox_virtual_machine_power." + powerResourceName,
-						ImportState:   true,
+						Config:       initialConfig,
+						ResourceName: "freebox_virtual_machine_power." + powerResourceName,
+						ImportState:  true,
 						ImportStateIdFunc: func(s *terraform.State) (string, error) {
 							return s.RootModule().Resources["freebox_virtual_machine."+vmResourceName].Primary.Attributes["id"], nil
 						},

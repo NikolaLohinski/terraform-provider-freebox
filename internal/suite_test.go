@@ -3,7 +3,7 @@ package internal_test
 import (
 	"fmt"
 	"math/rand"
-	"os"
+	"strings"
 	"testing"
 
 	"github.com/MakeNowJust/heredoc"
@@ -13,6 +13,7 @@ import (
 	"github.com/nikolalohinski/free-go/client"
 	freeboxTypes "github.com/nikolalohinski/free-go/types"
 	"github.com/nikolalohinski/terraform-provider-freebox/internal"
+	"github.com/nikolalohinski/terraform-provider-freebox/internal/mock"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	. "github.com/onsi/gomega/gstruct"
@@ -25,10 +26,10 @@ func TestProvider(t *testing.T) {
 
 var (
 	testAccProtoV6ProviderFactories = map[string]func() (tfprotov6.ProviderServer, error){
-		"freebox": providerserver.NewProtocol6WithError(internal.NewProvider("test")()),
+		"freebox": func() (tfprotov6.ProviderServer, error) {
+			return providerserver.NewProtocol6WithError(internal.NewProviderWithClient("test", freeboxClient)())()
+		},
 	}
-	endpoint      string
-	version       string
 	appID         string
 	token         string
 	root          string
@@ -42,26 +43,9 @@ var (
 )
 
 var _ = BeforeSuite(func(ctx SpecContext) {
-	var ok bool
-	endpoint, ok = os.LookupEnv("FREEBOX_ENDPOINT")
-	if !ok {
-		endpoint = "http://mafreebox.freebox.fr"
-	}
-	version, ok = os.LookupEnv("FREEBOX_VERSION")
-	if !ok {
-		version = "latest"
-	}
-	root, ok = os.LookupEnv("FREEBOX_ROOT")
-	if !ok {
-		root = "Freebox"
-	}
-	appID, ok = os.LookupEnv("FREEBOX_APP_ID")
-	if !ok {
-		appID = "terraform-provider-freebox"
-	}
-
-	token, ok = os.LookupEnv("FREEBOX_TOKEN")
-	Expect(ok).To(BeTrue(), "FREEBOX_TOKEN environment variable is not set")
+	root = "Freebox"
+	appID = "terraform-provider-freebox"
+	token = "mock-token"
 
 	providerBlock = heredoc.Doc(`
 		provider "freebox" {
@@ -77,10 +61,59 @@ var _ = BeforeSuite(func(ctx SpecContext) {
 		source_url_or_content: "https://raw.githubusercontent.com/NikolaLohinski/terraform-provider-freebox/main/examples/alpine-virt-3.20.0-aarch64.qcow2",
 	}
 
-	fc, err := client.New(endpoint, version)
-	Expect(err).To(BeNil())
+	mockClient := mock.New()
 
-	freeboxClient = fc.WithAppID(appID).WithPrivateToken(token)
+	// Seed the pre-existing virtual disk fixture along with its precomputed SHA-256 digest.
+	existingDiskSHA256 := strings.TrimPrefix(existingDisk.digest, "sha256:")
+	mockClient.SeedVirtualDisk(existingDisk.filepath, freeboxTypes.VirtualDiskInfo{
+		Type:        freeboxTypes.QCow2Disk,
+		ActualSize:  72220672,
+		VirtualSize: 72800256,
+	})
+	mockClient.SeedFileHashes(existingDisk.filepath, map[freeboxTypes.HashType]string{
+		freeboxTypes.HashTypeSHA256: existingDiskSHA256,
+	})
+	mockClient.SeedDownloadURLWithHashes(
+		existingDisk.source_url_or_content,
+		[]byte("mock-alpine-qcow2-disk"),
+		map[freeboxTypes.HashType]string{
+			freeboxTypes.HashTypeSHA256: existingDiskSHA256,
+		},
+	)
+
+	// Seed small text download fixtures matching examples/file-to-download.txt (68 bytes).
+	exampleDownloadContent := []byte("This file is to demonstrate the download of a file from the server.\n")
+	exampleDownloadURL := "https://raw.githubusercontent.com/NikolaLohinski/terraform-provider-freebox/refs/heads/main/examples/file-to-download.txt"
+	mockClient.SeedDownloadURL(exampleDownloadURL, exampleDownloadContent)
+	mockClient.SeedDownloadURL(exampleDownloadURL+"?new=true", exampleDownloadContent)
+
+	// Seed the Talos .raw.xz archive fixture with its precomputed SHA-256 digest.
+	mockClient.SeedDownloadURLWithHashes(
+		"https://factory.talos.dev/image/376567988ad370138ad8b2698212367b8edcb69b5fd68c80be1f2ec7d603b4ba/v1.9.4/nocloud-arm64.raw.xz",
+		[]byte("mock-talos-nocloud-arm64-raw-xz"),
+		map[freeboxTypes.HashType]string{
+			freeboxTypes.HashTypeSHA256: "19b07d31088b3beea83948506201d1648a31d859d177a8c5ebedfdfc44155a29",
+		},
+	)
+
+	// Seed a profile and associated network control entry for data source tests.
+	mockClient.SeedProfile(freeboxTypes.Profile{
+		ID:   1,
+		Name: "Default",
+		Icon: "default",
+	})
+	mockClient.SeedNetworkControl(freeboxTypes.NetworkControlInfo{
+		ProfileID:     1,
+		CurrentMode:   freeboxTypes.RuleModeAllowed,
+		RuleMode:      freeboxTypes.RuleModeAllowed,
+		OverrideMode:  freeboxTypes.RuleModeAllowed,
+		OverrideUntil: 0,
+		Override:      false,
+		Resolution:    60,
+		Macs:          []string{"02:00:00:00:00:01"},
+	})
+
+	freeboxClient = mockClient.WithAppID(appID).WithPrivateToken(token)
 
 	permissions, err := freeboxClient.Login(ctx)
 	Expect(err).To(BeNil())

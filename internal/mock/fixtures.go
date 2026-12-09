@@ -92,6 +92,39 @@ func (c *Client) SeedVirtualDisk(diskPath string, info types.VirtualDiskInfo) {
 	c.virtualDisks[key] = info
 }
 
+func cloneHashes(hashes map[types.HashType]string) map[types.HashType]string {
+	if len(hashes) == 0 {
+		return nil
+	}
+	out := make(map[types.HashType]string, len(hashes))
+	for k, v := range hashes {
+		norm := strings.ToLower(strings.TrimSpace(v))
+		if norm != "" {
+			out[k] = norm
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// SeedFileHashes attaches precomputed cryptographic digest overrides to an
+// existing non-directory file in the in-memory filesystem. Overrides are
+// preserved across copies/moves and cleared when the file content is
+// overwritten.
+func (c *Client) SeedFileHashes(filePath string, hashes map[types.HashType]string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	key := normalizeFSKey(filePath)
+	entry, ok := c.fsEntries[key]
+	if !ok || entry.isDir {
+		return
+	}
+	entry.hashes = cloneHashes(hashes)
+}
+
 // SeedDownloadURL registers deterministic payload bytes returned when
 // AddDownloadTask downloads rawURL.
 func (c *Client) SeedDownloadURL(rawURL string, content []byte) {
@@ -101,6 +134,24 @@ func (c *Client) SeedDownloadURL(rawURL string, content []byte) {
 	buf := make([]byte, len(content))
 	copy(buf, content)
 	c.downloadURLData[rawURL] = buf
+	delete(c.downloadURLHashes, rawURL)
+}
+
+// SeedDownloadURLWithHashes registers deterministic payload bytes along with
+// precomputed digest overrides for AddDownloadTask verification and subsequent
+// AddHashFileTask calls on the downloaded file.
+func (c *Client) SeedDownloadURLWithHashes(rawURL string, content []byte, hashes map[types.HashType]string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	buf := make([]byte, len(content))
+	copy(buf, content)
+	c.downloadURLData[rawURL] = buf
+	if cloned := cloneHashes(hashes); len(cloned) > 0 {
+		c.downloadURLHashes[rawURL] = cloned
+	} else {
+		delete(c.downloadURLHashes, rawURL)
+	}
 }
 
 // SeedDownloadConfiguration replaces the stored DownloadConfiguration.
