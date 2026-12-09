@@ -1,0 +1,231 @@
+package mock
+
+import (
+	"strings"
+	"time"
+
+	"github.com/nikolalohinski/free-go/types"
+)
+
+// SeedAPIVersion replaces the APIVersion metadata returned by APIVersion.
+func (c *Client) SeedAPIVersion(v types.APIVersion) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.apiVersion = v
+}
+
+// SeedPermissions replaces the Permissions returned by Login.
+func (c *Client) SeedPermissions(p types.Permissions) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.permissions = p
+}
+
+// SeedSystemInfo replaces the SystemConfig returned by GetSystemInfo.
+func (c *Client) SeedSystemInfo(info types.SystemConfig) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.systemInfo = info
+}
+
+// SeedLanConfig replaces the LanConfig returned by GetLanConfig.
+func (c *Client) SeedLanConfig(cfg types.LanConfig) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.lanConfig = cfg
+}
+
+// SeedLanInterface registers or replaces a LAN interface and its hosts.
+func (c *Client) SeedLanInterface(name string, hosts ...types.LanInterfaceHost) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	m := make(map[string]types.LanInterfaceHost, len(hosts))
+	for _, h := range hosts {
+		cloned := cloneLanHost(h)
+		if cloned.Interface == "" {
+			cloned.Interface = name
+		}
+		m[cloned.ID] = cloned
+	}
+	c.lanInterfaces[name] = m
+}
+
+// SeedDirectory creates a directory and any missing parent directories in the
+// in-memory filesystem.
+func (c *Client) SeedDirectory(dirPath string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	key := normalizeFSKey(dirPath)
+	c.ensureParentDirsLocked(key)
+	c.fsEntries[key] = &fsEntry{
+		isDir:   true,
+		modTime: uint64(time.Now().Unix()),
+	}
+}
+
+// SeedFile creates or overwrites a file (and any missing parent directories) in
+// the in-memory filesystem.
+func (c *Client) SeedFile(filePath string, content []byte, contentType string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	key := normalizeFSKey(filePath)
+	c.writeFileLocked(key, content, contentType)
+}
+
+// SeedVirtualDisk registers a virtual disk entry and ensures a backing file
+// exists at diskPath in the in-memory filesystem.
+func (c *Client) SeedVirtualDisk(diskPath string, info types.VirtualDiskInfo) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	key := normalizeFSKey(diskPath)
+	if _, exists := c.fsEntries[key]; !exists {
+		c.writeFileLocked(key, []byte("mock-virtual-disk"), "application/octet-stream")
+	}
+	c.virtualDisks[key] = info
+}
+
+// SeedDownloadURL registers deterministic payload bytes returned when
+// AddDownloadTask downloads rawURL.
+func (c *Client) SeedDownloadURL(rawURL string, content []byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	buf := make([]byte, len(content))
+	copy(buf, content)
+	c.downloadURLData[rawURL] = buf
+}
+
+// SeedDownloadConfiguration replaces the stored DownloadConfiguration.
+func (c *Client) SeedDownloadConfiguration(cfg types.DownloadConfiguration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.downloadConfig = cloneDownloadConfig(cfg)
+}
+
+// SeedVirtualMachineInfo replaces the base VirtualMachinesInfo host capacities.
+func (c *Client) SeedVirtualMachineInfo(info types.VirtualMachinesInfo) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.vmInfo = cloneVMInfo(info)
+}
+
+// SeedVirtualMachineDistributions replaces the list of VM distributions
+// returned by GetVirtualMachineDistributions.
+func (c *Client) SeedVirtualMachineDistributions(dists []types.VirtualMachineDistribution) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	out := make([]types.VirtualMachineDistribution, len(dists))
+	copy(out, dists)
+	c.vmDistributions = out
+}
+
+// SeedVirtualMachine inserts or replaces a virtual machine fixture and advances
+// the internal VM ID counter past vm.ID.
+func (c *Client) SeedVirtualMachine(vm types.VirtualMachine) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if vm.ID > c.nextVMID {
+		c.nextVMID = vm.ID
+	}
+	c.vms[vm.ID] = cloneVM(vm)
+}
+
+// SeedPortForwardingRule inserts or replaces a port forwarding rule fixture and
+// advances the internal rule ID counter past rule.ID.
+func (c *Client) SeedPortForwardingRule(rule types.PortForwardingRule) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if rule.ID > c.nextPortForwardID {
+		c.nextPortForwardID = rule.ID
+	}
+	c.portForwardRules[rule.ID] = clonePortForwardRule(rule)
+}
+
+// SeedDHCPStaticLease inserts or replaces a DHCP static lease fixture, keyed by
+// uppercase normalized MAC/ID.
+func (c *Client) SeedDHCPStaticLease(lease types.DHCPStaticLeaseInfo) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	key := strings.ToUpper(lease.ID)
+	if key == "" {
+		key = strings.ToUpper(lease.Mac)
+	}
+	cloned := cloneDHCPLease(lease)
+	cloned.ID = key
+	if cloned.Mac == "" {
+		cloned.Mac = key
+	} else {
+		cloned.Mac = strings.ToUpper(cloned.Mac)
+	}
+	c.dhcpLeases[key] = cloned
+}
+
+// SeedVPNServerConfig inserts or replaces a VPN server slot configuration.
+func (c *Client) SeedVPNServerConfig(id types.VPNServerID, cfg types.VPNServerConfig) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	cloned := cloneVPNServerConfig(cfg)
+	if cloned.ID == "" {
+		cloned.ID = id
+	}
+	c.vpnServers[id] = cloned
+}
+
+// SeedVPNUser inserts or replaces a VPN user fixture.
+func (c *Client) SeedVPNUser(payload types.VPNUserPayload) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.vpnUsers[payload.Login] = vpnUserEntry{
+		login:       payload.Login,
+		password:    payload.Password,
+		description: payload.Description,
+	}
+}
+
+// SeedSambaConfiguration replaces the stored SambaConfiguration.
+func (c *Client) SeedSambaConfiguration(cfg types.SambaConfiguration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.sambaConfig = cfg
+}
+
+// SeedAFPConfiguration replaces the stored AFPConfiguration.
+func (c *Client) SeedAFPConfiguration(cfg types.AFPConfiguration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.afpConfig = cfg
+}
+
+// SeedProfile inserts or replaces a Profile fixture.
+func (c *Client) SeedProfile(profile types.Profile) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.profiles[profile.ID] = profile
+}
+
+// SeedNetworkControl inserts or replaces a NetworkControlInfo fixture.
+func (c *Client) SeedNetworkControl(info types.NetworkControlInfo) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.networkControls[info.ProfileID] = cloneNetworkControl(info)
+}

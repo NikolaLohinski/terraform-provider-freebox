@@ -31,6 +31,9 @@ type freeboxProvider struct {
 	// provider is built and ran locally, and "test" when running acceptance
 	// testing.
 	version string
+	// client, when non-nil, is injected directly into resources and data
+	// sources during Configure instead of creating a live Freebox API client.
+	client client.Client
 }
 
 // freeboxProviderModel describes the provider data model.
@@ -77,6 +80,12 @@ func (p *freeboxProvider) Configure(ctx context.Context, req provider.ConfigureR
 	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
 
 	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	if p.client != nil {
+		resp.DataSourceData = p.client
+		resp.ResourceData = p.client
 		return
 	}
 
@@ -155,6 +164,18 @@ func NewProvider(version string) func() provider.Provider {
 	return func() provider.Provider {
 		return &freeboxProvider{
 			version: version,
+		}
+	}
+}
+
+// NewProviderWithClient returns a provider constructor that injects c into
+// every resource and data source during Configure, bypassing live Freebox
+// client initialization. Intended for tests.
+func NewProviderWithClient(version string, c client.Client) func() provider.Provider {
+	return func() provider.Provider {
+		return &freeboxProvider{
+			version: version,
+			client:  c,
 		}
 	}
 }

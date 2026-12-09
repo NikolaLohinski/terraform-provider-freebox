@@ -1,0 +1,760 @@
+package mock
+
+import (
+	"bytes"
+	"context"
+	"crypto/md5"
+	"crypto/sha1"
+	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/hex"
+	"fmt"
+	"hash"
+	"mime"
+	goPath "path"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/nikolalohinski/free-go/client"
+	"github.com/nikolalohinski/free-go/types"
+)
+
+type fsEntry struct {
+	isDir       bool
+	content     []byte
+	contentType string
+	modTime     uint64
+	hidden      bool
+}
+
+// normalizeFSKey converts any Freebox path (with or without leading/trailing
+// slash) into a canonical lookup key without a leading slash. Root "/" maps to
+// "".
+func normalizeFSKey(p string) string {
+	cleaned := goPath.Clean("/" + strings.TrimSpace(p))
+	return strings.TrimPrefix(cleaned, "/")
+}
+
+func joinFSKey(parent, name string) string {
+	p := normalizeFSKey(parent)
+	n := strings.Trim(name, "/")
+	if p == "" {
+		return normalizeFSKey(n)
+	}
+	if n == "" {
+		return p
+	}
+	return normalizeFSKey(p + "/" + n)
+}
+
+func splitFSKey(key string) (parentKey, name string) {
+	if key == "" {
+		return "", ""
+	}
+	idx := strings.LastIndex(key, "/")
+	if idx < 0 {
+		return "", key
+	}
+	return key[:idx], key[idx+1:]
+}
+
+func buildFileInfoForRequest(reqPath string, entry *fsEntry) types.FileInfo {
+	clean := goPath.Clean(reqPath)
+	parent := goPath.Dir(clean)
+	name := goPath.Base(clean)
+
+	if clean == "/" {
+		parent = "/"
+		name = ""
+	} else if parent == "." {
+		parent = ""
+	}
+
+	info := types.FileInfo{
+		Parent:       types.Base64Path(parent),
+		Modification: entry.modTime,
+		Hidden:       entry.hidden || strings.HasPrefix(name, "."),
+		Name:         name,
+		Path:         types.Base64Path(clean),
+	}
+
+	if entry.isDir {
+		info.Type = types.FileTypeDirectory
+		info.MimeType = "inode/directory"
+	} else {
+		info.Type = types.FileTypeFile
+		info.SizeBytes = uint64(len(entry.content))
+		info.MimeType = entry.contentType
+		if info.MimeType == "" {
+			info.MimeType = detectContentType(name)
+		}
+	}
+
+	return info
+}
+
+func detectContentType(name string) string {
+	if ext := goPath.Ext(name); ext != "" {
+		if detected := mime.TypeByExtension(ext); detected != "" {
+			return detected
+		}
+	}
+	return "application/octet-stream"
+}
+
+func (c *Client) ensureParentDirsLocked(key string) {
+	parentKey, _ := splitFSKey(key)
+	if parentKey == "" {
+		return
+	}
+
+	now := uint64(time.Now().Unix())
+	parts := strings.Split(parentKey, "/")
+	curr := ""
+	for _, part := range parts {
+		if curr == "" {
+			curr = part
+		} else {
+			curr += "/" + part
+		}
+		if _, ok := c.fsEntries[curr]; !ok {
+			c.fsEntries[curr] = &fsEntry{
+				isDir:   true,
+				modTime: now,
+			}
+		}
+	}
+}
+
+func (c *Client) writeFileLocked(key string, content []byte, contentType string) {
+	c.ensureParentDirsLocked(key)
+	buf := make([]byte, len(content))
+	copy(buf, content)
+	if contentType == "" {
+		_, name := splitFSKey(key)
+		contentType = detectContentType(name)
+	}
+	c.fsEntries[key] = &fsEntry{
+		isDir:       false,
+		content:     buf,
+		contentType: contentType,
+		modTime:     uint64(time.Now().Unix()),
+	}
+}
+
+func (c *Client) removePathLocked(key string) {
+	delete(c.fsEntries, key)
+	delete(c.virtualDisks, key)
+	prefix := key + "/"
+	for k := range c.fsEntries {
+		if strings.HasPrefix(k, prefix) {
+			delete(c.fsEntries, k)
+			delete(c.virtualDisks, k)
+		}
+	}
+}
+
+func (c *Client) nextUniqueKeyLocked(dstKey string) string {
+	ext := goPath.Ext(dstKey)
+	base := strings.TrimSuffix(dstKey, ext)
+	candidate := base + "_copy" + ext
+	if _, exists := c.fsEntries[candidate]; !exists {
+		return candidate
+	}
+	for i := 2; ; i++ {
+		candidate = fmt.Sprintf("%s_copy_%d%s", base, i, ext)
+		if _, exists := c.fsEntries[candidate]; !exists {
+			return candidate
+		}
+	}
+}
+
+func cloneFSTask(t types.FileSystemTask) types.FileSystemTask {
+	out := t
+	if t.Sources != nil {
+		out.Sources = make([]string, len(t.Sources))
+		copy(out.Sources, t.Sources)
+	}
+	return out
+}
+
+// GetFileInfo returns metadata for the file or directory at path, or
+// client.ErrPathNotFound if it does not exist.
+func (c *Client) GetFileInfo(ctx context.Context, p string) (types.FileInfo, error) {
+	if err := c.checkError(ctx, "GetFileInfo"); err != nil {
+		return types.FileInfo{}, err
+	}
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	key := normalizeFSKey(p)
+	entry, ok := c.fsEntries[key]
+	if !ok {
+		return types.FileInfo{}, client.ErrPathNotFound
+	}
+
+	return buildFileInfoForRequest(p, entry), nil
+}
+
+// GetFile returns a reader over a copy of the file bytes at path, or
+// client.ErrPathNotFound if it does not exist or is a directory.
+func (c *Client) GetFile(ctx context.Context, p string) (types.File, error) {
+	if err := c.checkError(ctx, "GetFile"); err != nil {
+		return types.File{}, err
+	}
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	key := normalizeFSKey(p)
+	entry, ok := c.fsEntries[key]
+	if !ok || entry.isDir {
+		return types.File{}, client.ErrPathNotFound
+	}
+
+	buf := make([]byte, len(entry.content))
+	copy(buf, entry.content)
+
+	_, name := splitFSKey(key)
+	ct := entry.contentType
+	if ct == "" {
+		ct = detectContentType(name)
+	}
+
+	return types.File{
+		ContentType: ct,
+		FileName:    name,
+		Content:     bytes.NewReader(buf),
+	}, nil
+}
+
+// ListFiles returns sorted FileInfo entries for the direct children of dirPath,
+// excluding dirPath itself. Returns client.ErrPathNotFound if dirPath does not
+// exist or is not a directory.
+func (c *Client) ListFiles(ctx context.Context, dirPath string) ([]types.FileInfo, error) {
+	if err := c.checkError(ctx, "ListFiles"); err != nil {
+		return nil, err
+	}
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	dirKey := normalizeFSKey(dirPath)
+	entry, ok := c.fsEntries[dirKey]
+	if !ok || !entry.isDir {
+		return nil, client.ErrPathNotFound
+	}
+
+	cleanDir := goPath.Clean(dirPath)
+	var childKeys []string
+	for k := range c.fsEntries {
+		if k == "" || k == dirKey {
+			continue
+		}
+		parentKey, _ := splitFSKey(k)
+		if parentKey == dirKey {
+			childKeys = append(childKeys, k)
+		}
+	}
+
+	sort.Strings(childKeys)
+
+	files := make([]types.FileInfo, 0, len(childKeys))
+	for _, ck := range childKeys {
+		_, childName := splitFSKey(ck)
+		childReqPath := goPath.Join(cleanDir, childName)
+		files = append(files, buildFileInfoForRequest(childReqPath, c.fsEntries[ck]))
+	}
+
+	return files, nil
+}
+
+// CreateDirectory creates a directory named name under parent. Returns
+// client.ErrDestinationConflict if the target path already exists, or
+// client.ErrPathNotFound if a non-root parent does not exist or is not a
+// directory.
+func (c *Client) CreateDirectory(ctx context.Context, parent, name string) (string, error) {
+	if err := c.checkError(ctx, "CreateDirectory"); err != nil {
+		return "", err
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	parentKey := normalizeFSKey(parent)
+	if parentKey != "" {
+		parentEntry, ok := c.fsEntries[parentKey]
+		if !ok || !parentEntry.isDir {
+			return "", client.ErrPathNotFound
+		}
+	}
+
+	targetKey := joinFSKey(parent, name)
+	if _, exists := c.fsEntries[targetKey]; exists {
+		return "", client.ErrDestinationConflict
+	}
+
+	c.fsEntries[targetKey] = &fsEntry{
+		isDir:   true,
+		modTime: uint64(time.Now().Unix()),
+	}
+
+	return goPath.Join(parent, name), nil
+}
+
+// RemoveFiles removes all specified files and directory subtrees and records a
+// completed FileSystemTask.
+func (c *Client) RemoveFiles(ctx context.Context, paths []string) (types.FileSystemTask, error) {
+	if err := c.checkError(ctx, "RemoveFiles"); err != nil {
+		return types.FileSystemTask{}, err
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	now := time.Now().Unix()
+	c.nextFSTaskID++
+	task := types.FileSystemTask{
+		ID:               c.nextFSTaskID,
+		Type:             types.FileTaskTypeRemove,
+		State:            types.FileTaskStateDone,
+		Error:            types.FileTaskErrorNone,
+		NumberFiles:      int64(len(paths)),
+		CreatedTimestamp: now,
+		StartedTimestamp: now,
+		DoneTimestamp:    now,
+		ProgressPercent:  100,
+		Sources:          append([]string(nil), paths...),
+	}
+
+	for _, p := range paths {
+		key := normalizeFSKey(p)
+		if _, ok := c.fsEntries[key]; !ok {
+			task.State = types.FileTaskStateFailed
+			task.Error = types.FileTaskErrorFileNotFound
+			task.ProgressPercent = 0
+			c.fsTasks[task.ID] = task
+			return cloneFSTask(task), nil
+		}
+	}
+
+	for _, p := range paths {
+		key := normalizeFSKey(p)
+		c.removePathLocked(key)
+		task.NumberFilesDone++
+	}
+
+	c.fsTasks[task.ID] = task
+	return cloneFSTask(task), nil
+}
+
+// MoveFiles moves files or directory subtrees from sources to destination,
+// applying mode on conflicts and recording a FileSystemTask.
+func (c *Client) MoveFiles(ctx context.Context, sources []string, destination string, mode types.FileMoveMode) (types.FileSystemTask, error) {
+	if err := c.checkError(ctx, "MoveFiles"); err != nil {
+		return types.FileSystemTask{}, err
+	}
+
+	return c.transferFiles(sources, destination, string(mode), true), nil
+}
+
+// CopyFiles copies files or directory subtrees from sources to destination,
+// applying mode on conflicts and recording a FileSystemTask.
+func (c *Client) CopyFiles(ctx context.Context, sources []string, destination string, mode types.FileCopyMode) (types.FileSystemTask, error) {
+	if err := c.checkError(ctx, "CopyFiles"); err != nil {
+		return types.FileSystemTask{}, err
+	}
+
+	return c.transferFiles(sources, destination, string(mode), false), nil
+}
+
+func (c *Client) transferFiles(sources []string, destination, mode string, move bool) types.FileSystemTask {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	now := time.Now().Unix()
+	c.nextFSTaskID++
+	taskType := types.FileTaskTypeCopy
+	if move {
+		taskType = types.FileTaskTypeMove
+	}
+
+	task := types.FileSystemTask{
+		ID:               c.nextFSTaskID,
+		Type:             taskType,
+		State:            types.FileTaskStateDone,
+		Error:            types.FileTaskErrorNone,
+		NumberFiles:      int64(len(sources)),
+		CreatedTimestamp: now,
+		StartedTimestamp: now,
+		DoneTimestamp:    now,
+		ProgressPercent:  100,
+		Sources:          append([]string(nil), sources...),
+		Destination:      destination,
+	}
+
+	rawDstKey := normalizeFSKey(destination)
+
+	for _, src := range sources {
+		srcKey := normalizeFSKey(src)
+		srcEntry, ok := c.fsEntries[srcKey]
+		if !ok {
+			task.State = types.FileTaskStateFailed
+			task.Error = types.FileTaskErrorFileNotFound
+			task.ProgressPercent = 0
+			c.fsTasks[task.ID] = task
+			return cloneFSTask(task)
+		}
+
+		dstKey := rawDstKey
+		if len(sources) > 1 {
+			_, base := splitFSKey(srcKey)
+			dstKey = joinFSKey(rawDstKey, base)
+		} else if dstEntry, exists := c.fsEntries[rawDstKey]; exists && dstEntry.isDir && !srcEntry.isDir {
+			_, base := splitFSKey(srcKey)
+			dstKey = joinFSKey(rawDstKey, base)
+		}
+
+		if srcKey == dstKey {
+			task.State = types.FileTaskStateFailed
+			task.Error = types.FileTaskErrorSameFile
+			task.ProgressPercent = 0
+			c.fsTasks[task.ID] = task
+			return cloneFSTask(task)
+		}
+
+		if srcEntry.isDir && strings.HasPrefix(dstKey, srcKey+"/") {
+			task.State = types.FileTaskStateFailed
+			task.Error = types.FileTaskErrorCopyIntoItself
+			task.ProgressPercent = 0
+			c.fsTasks[task.ID] = task
+			return cloneFSTask(task)
+		}
+
+		if existing, exists := c.fsEntries[dstKey]; exists {
+			switch mode {
+			case string(types.FileCopyModeSkip):
+				task.NumberFilesDone++
+				continue
+			case string(types.FileCopyModeRecent):
+				if srcEntry.modTime <= existing.modTime {
+					task.NumberFilesDone++
+					continue
+				}
+				c.removePathLocked(dstKey)
+			case string(types.FileCopyModeBoth):
+				dstKey = c.nextUniqueKeyLocked(dstKey)
+			default:
+				// Overwrite mode (or empty default).
+				c.removePathLocked(dstKey)
+			}
+		}
+
+		c.ensureParentDirsLocked(dstKey)
+		c.copySubtreeLocked(srcKey, dstKey)
+		if move {
+			c.removePathLocked(srcKey)
+		}
+
+		task.NumberFilesDone++
+	}
+
+	c.fsTasks[task.ID] = task
+	return cloneFSTask(task)
+}
+
+func (c *Client) copySubtreeLocked(srcKey, dstKey string) {
+	cloneEntry := func(e *fsEntry) *fsEntry {
+		cp := &fsEntry{
+			isDir:       e.isDir,
+			contentType: e.contentType,
+			modTime:     e.modTime,
+			hidden:      e.hidden,
+		}
+		if e.content != nil {
+			cp.content = make([]byte, len(e.content))
+			copy(cp.content, e.content)
+		}
+		return cp
+	}
+
+	srcEntry := c.fsEntries[srcKey]
+	c.fsEntries[dstKey] = cloneEntry(srcEntry)
+	if vd, ok := c.virtualDisks[srcKey]; ok {
+		c.virtualDisks[dstKey] = vd
+	}
+
+	if !srcEntry.isDir {
+		return
+	}
+
+	prefix := srcKey + "/"
+	var childKeys []string
+	for k := range c.fsEntries {
+		if strings.HasPrefix(k, prefix) {
+			childKeys = append(childKeys, k)
+		}
+	}
+
+	for _, ck := range childKeys {
+		rel := strings.TrimPrefix(ck, prefix)
+		newKey := dstKey + "/" + rel
+		c.fsEntries[newKey] = cloneEntry(c.fsEntries[ck])
+		if vd, ok := c.virtualDisks[ck]; ok {
+			c.virtualDisks[newKey] = vd
+		}
+	}
+}
+
+// AddHashFileTask computes the requested cryptographic digest (md5, sha1,
+// sha256, sha512) of the file in memory and records a FileSystemTask whose
+// digest can be fetched via GetHashResult. Missing files or unknown hash types
+// produce a failed task rather than an immediate transport error.
+func (c *Client) AddHashFileTask(ctx context.Context, payload types.HashPayload) (types.FileSystemTask, error) {
+	if err := c.checkError(ctx, "AddHashFileTask"); err != nil {
+		return types.FileSystemTask{}, err
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	now := time.Now().Unix()
+	c.nextFSTaskID++
+	task := types.FileSystemTask{
+		ID:               c.nextFSTaskID,
+		Type:             types.FileTaskTypeHash,
+		State:            types.FileTaskStateDone,
+		Error:            types.FileTaskErrorNone,
+		CreatedTimestamp: now,
+		StartedTimestamp: now,
+		DoneTimestamp:    now,
+		ProgressPercent:  100,
+		Sources:          []string{string(payload.Path)},
+	}
+
+	key := normalizeFSKey(string(payload.Path))
+	entry, ok := c.fsEntries[key]
+	if !ok || entry.isDir {
+		task.State = types.FileTaskStateFailed
+		task.Error = types.FileTaskErrorFileNotFound
+		task.ProgressPercent = 0
+		c.fsTasks[task.ID] = task
+		return cloneFSTask(task), nil
+	}
+
+	var h hash.Hash
+	switch payload.HashType {
+	case types.HashTypeMD5:
+		h = md5.New()
+	case types.HashTypeSHA1:
+		h = sha1.New()
+	case types.HashTypeSHA256:
+		h = sha256.New()
+	case types.HashTypeSHA512:
+		h = sha512.New()
+	default:
+		task.State = types.FileTaskStateFailed
+		task.Error = types.FileTaskErrorUnknownHashType
+		task.ProgressPercent = 0
+		c.fsTasks[task.ID] = task
+		return cloneFSTask(task), nil
+	}
+
+	_, _ = h.Write(entry.content)
+	digest := hex.EncodeToString(h.Sum(nil))
+
+	task.TotalBytes = int64(len(entry.content))
+	task.TotalBytesDone = int64(len(entry.content))
+	task.NumberFiles = 1
+	task.NumberFilesDone = 1
+	c.fsTasks[task.ID] = task
+	c.hashResults[task.ID] = digest
+
+	return cloneFSTask(task), nil
+}
+
+// GetHashResult returns the computed hex digest for a completed hash task, or
+// client.ErrTaskNotFound if the task does not exist or has no hash result.
+func (c *Client) GetHashResult(ctx context.Context, identifier int64) (string, error) {
+	if err := c.checkError(ctx, "GetHashResult"); err != nil {
+		return "", err
+	}
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	digest, ok := c.hashResults[identifier]
+	if !ok {
+		return "", client.ErrTaskNotFound
+	}
+
+	return digest, nil
+}
+
+// ExtractFile extracts an archive file from payload.Src into payload.Dst and
+// records a FileSystemTask.
+func (c *Client) ExtractFile(ctx context.Context, payload types.ExtractFilePayload) (types.FileSystemTask, error) {
+	if err := c.checkError(ctx, "ExtractFile"); err != nil {
+		return types.FileSystemTask{}, err
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	now := time.Now().Unix()
+	c.nextFSTaskID++
+	task := types.FileSystemTask{
+		ID:               c.nextFSTaskID,
+		Type:             types.FileTaskTypeExtract,
+		State:            types.FileTaskStateDone,
+		Error:            types.FileTaskErrorNone,
+		CreatedTimestamp: now,
+		StartedTimestamp: now,
+		DoneTimestamp:    now,
+		ProgressPercent:  100,
+		Sources:          []string{string(payload.Src)},
+		Destination:      string(payload.Dst),
+	}
+
+	srcKey := normalizeFSKey(string(payload.Src))
+	srcEntry, ok := c.fsEntries[srcKey]
+	if !ok || srcEntry.isDir {
+		task.State = types.FileTaskStateFailed
+		task.Error = types.FileTaskErrorFileNotFound
+		task.ProgressPercent = 0
+		c.fsTasks[task.ID] = task
+		return cloneFSTask(task), nil
+	}
+
+	dstDirKey := normalizeFSKey(string(payload.Dst))
+	if dstDirKey != "" {
+		if existing, exists := c.fsEntries[dstDirKey]; exists && !existing.isDir {
+			task.State = types.FileTaskStateFailed
+			task.Error = types.FileTaskErrorDestIsNotDir
+			task.ProgressPercent = 0
+			c.fsTasks[task.ID] = task
+			return cloneFSTask(task), nil
+		}
+		c.ensureParentDirsLocked(dstDirKey)
+		if _, exists := c.fsEntries[dstDirKey]; !exists {
+			c.fsEntries[dstDirKey] = &fsEntry{
+				isDir:   true,
+				modTime: uint64(now),
+			}
+		}
+	}
+
+	_, base := splitFSKey(srcKey)
+	ext := goPath.Ext(base)
+	outName := strings.TrimSuffix(base, ext)
+	if outName == "" {
+		outName = base + ".extracted"
+	}
+	outKey := joinFSKey(dstDirKey, outName)
+
+	if _, exists := c.fsEntries[outKey]; exists && !payload.Overwrite {
+		task.State = types.FileTaskStateFailed
+		task.Error = types.FileTaskErrorFileExists
+		task.ProgressPercent = 0
+		c.fsTasks[task.ID] = task
+		return cloneFSTask(task), nil
+	}
+
+	c.writeFileLocked(outKey, srcEntry.content, detectContentType(outName))
+	if payload.DeleteArchive {
+		c.removePathLocked(srcKey)
+	}
+
+	task.NumberFiles = 1
+	task.NumberFilesDone = 1
+	task.TotalBytes = int64(len(srcEntry.content))
+	task.TotalBytesDone = int64(len(srcEntry.content))
+	c.fsTasks[task.ID] = task
+
+	return cloneFSTask(task), nil
+}
+
+// ListFileSystemTasks returns all filesystem tasks sorted by ID.
+func (c *Client) ListFileSystemTasks(ctx context.Context) ([]types.FileSystemTask, error) {
+	if err := c.checkError(ctx, "ListFileSystemTasks"); err != nil {
+		return nil, err
+	}
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	ids := make([]int64, 0, len(c.fsTasks))
+	for id := range c.fsTasks {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+
+	result := make([]types.FileSystemTask, 0, len(ids))
+	for _, id := range ids {
+		result = append(result, cloneFSTask(c.fsTasks[id]))
+	}
+
+	return result, nil
+}
+
+// GetFileSystemTask returns the filesystem task with the given ID, or
+// client.ErrTaskNotFound if it does not exist.
+func (c *Client) GetFileSystemTask(ctx context.Context, identifier int64) (types.FileSystemTask, error) {
+	if err := c.checkError(ctx, "GetFileSystemTask"); err != nil {
+		return types.FileSystemTask{}, err
+	}
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	task, ok := c.fsTasks[identifier]
+	if !ok {
+		return types.FileSystemTask{}, client.ErrTaskNotFound
+	}
+
+	return cloneFSTask(task), nil
+}
+
+// UpdateFileSystemTask updates the state of a filesystem task, or returns
+// client.ErrTaskNotFound if it does not exist.
+func (c *Client) UpdateFileSystemTask(ctx context.Context, identifier int64, payload types.FileSytemTaskUpdate) (types.FileSystemTask, error) {
+	if err := c.checkError(ctx, "UpdateFileSystemTask"); err != nil {
+		return types.FileSystemTask{}, err
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	task, ok := c.fsTasks[identifier]
+	if !ok {
+		return types.FileSystemTask{}, client.ErrTaskNotFound
+	}
+
+	if payload.State != "" {
+		task.State = payload.State
+	}
+	c.fsTasks[identifier] = task
+
+	return cloneFSTask(task), nil
+}
+
+// DeleteFileSystemTask removes a filesystem task and any associated hash
+// result, or returns client.ErrTaskNotFound if the task does not exist.
+func (c *Client) DeleteFileSystemTask(ctx context.Context, identifier int64) error {
+	if err := c.checkError(ctx, "DeleteFileSystemTask"); err != nil {
+		return err
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if _, ok := c.fsTasks[identifier]; !ok {
+		return client.ErrTaskNotFound
+	}
+
+	delete(c.fsTasks, identifier)
+	delete(c.hashResults, identifier)
+	return nil
+}
