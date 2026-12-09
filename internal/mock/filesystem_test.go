@@ -490,6 +490,23 @@ func TestFilesystemOverlappingAncestorDescendantRejected(t *testing.T) {
 	if _, err := c.GetFileInfo(ctx, "/Freebox/a/b/file.txt"); err != nil {
 		t.Fatalf("source tree should remain intact: %v", err)
 	}
+
+	// Copying or moving a file under its own path must fail without mutating the file or creating a child.
+	c.SeedFile("/Freebox/a.txt", []byte("plain-file"), "text/plain")
+	copyUnderFile, err := c.CopyFiles(ctx, []string{"/Freebox/a.txt"}, "/Freebox/a.txt/child", types.FileCopyModeOverwrite)
+	if err != nil || copyUnderFile.State != types.FileTaskStateFailed || copyUnderFile.Error != types.FileTaskErrorCopyIntoItself {
+		t.Fatalf("expected CopyFiles under file path to fail with CopyIntoItself, got %+v, %v", copyUnderFile, err)
+	}
+	moveUnderFile, err := c.MoveFiles(ctx, []string{"/Freebox/a.txt"}, "/Freebox/a.txt/child", types.FileMoveModeOverwrite)
+	if err != nil || moveUnderFile.State != types.FileTaskStateFailed || moveUnderFile.Error != types.FileTaskErrorCopyIntoItself {
+		t.Fatalf("expected MoveFiles under file path to fail with CopyIntoItself, got %+v, %v", moveUnderFile, err)
+	}
+	if info, err := c.GetFileInfo(ctx, "/Freebox/a.txt"); err != nil || info.Type != types.FileTypeFile {
+		t.Fatalf("expected source file /Freebox/a.txt to survive as a file, got %+v, %v", info, err)
+	}
+	if _, err := c.GetFileInfo(ctx, "/Freebox/a.txt/child"); !errors.Is(err, client.ErrPathNotFound) {
+		t.Fatalf("expected no child created under /Freebox/a.txt, got %v", err)
+	}
 }
 
 func TestUploadCancelAndSinglePublishSemantics(t *testing.T) {

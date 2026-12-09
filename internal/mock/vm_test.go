@@ -308,14 +308,28 @@ func TestEventSubscribersReceiveIsolatedPayloadSlices(t *testing.T) {
 	// Mutating caller's slice after EmitRawEvent must not corrupt delivered events.
 	callerBuf[0] = 'X'
 
-	ev1 := <-sub1
+	recv := func(ch <-chan types.Event, label string) types.Event {
+		t.Helper()
+		select {
+		case ev, ok := <-ch:
+			if !ok {
+				t.Fatalf("%s channel closed unexpectedly", label)
+			}
+			return ev
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for event on %s", label)
+			return types.Event{}
+		}
+	}
+
+	ev1 := recv(sub1, "sub1 (EmitRawEvent)")
 	if string(ev1.Notification.Result) != original {
 		t.Fatalf("sub1 saw caller mutation: got %q, want %q", string(ev1.Notification.Result), original)
 	}
 	// Mutating sub1's slice must not affect sub2's delivered event.
 	ev1.Notification.Result[0] = 'Y'
 
-	ev2 := <-sub2
+	ev2 := recv(sub2, "sub2 (EmitRawEvent)")
 	if string(ev2.Notification.Result) != original {
 		t.Fatalf("sub2 saw sub1 mutation: got %q, want %q", string(ev2.Notification.Result), original)
 	}
@@ -324,9 +338,9 @@ func TestEventSubscribersReceiveIsolatedPayloadSlices(t *testing.T) {
 	if err := c.EmitEvent(desc, types.VmStateChange{ID: 9, Status: types.StoppedStatus}); err != nil {
 		t.Fatalf("EmitEvent: %v", err)
 	}
-	emitted1 := <-sub1
+	emitted1 := recv(sub1, "sub1 (EmitEvent)")
 	emitted1.Notification.Result[0] = 'Z'
-	emitted2 := <-sub2
+	emitted2 := recv(sub2, "sub2 (EmitEvent)")
 	change, err := emitted2.Notification.VmStateChange()
 	if err != nil || change.ID != 9 || change.Status != types.StoppedStatus {
 		t.Fatalf("sub2 failed to decode isolated EmitEvent payload: %+v, %v", change, err)

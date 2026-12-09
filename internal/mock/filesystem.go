@@ -426,7 +426,7 @@ func (c *Client) transferFiles(sources []string, destination, mode string, move 
 			return cloneFSTask(task)
 		}
 
-		if srcKey == "" || dstKey == "" || (srcEntry.isDir && strings.HasPrefix(dstKey, srcKey+"/")) || strings.HasPrefix(srcKey, dstKey+"/") {
+		if srcKey == "" || dstKey == "" || strings.HasPrefix(dstKey, srcKey+"/") || strings.HasPrefix(srcKey, dstKey+"/") {
 			task.State = types.FileTaskStateFailed
 			task.Error = types.FileTaskErrorCopyIntoItself
 			task.ProgressPercent = 0
