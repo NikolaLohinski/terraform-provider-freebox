@@ -192,11 +192,13 @@ var _ = Describe(`resource "freebox_dhcp_lease" { ... }`, func() {
 						ImportState:        true,
 						ImportStateId:      strings.ToUpper(mac),
 						ImportStatePersist: true,
-						Check: resource.ComposeAggregateTestCheckFunc(
-							resource.TestCheckResourceAttr("freebox_dhcp_lease."+resourceName, "mac", strings.ToUpper(mac)),
-							resource.TestCheckResourceAttr("freebox_dhcp_lease."+resourceName, "ip", ip),
-						),
-						Destroy: true,
+						ImportStateCheck: func(states []*terraform.InstanceState) error {
+							Expect(states).To(HaveLen(1))
+							Expect(states[0].ID).To(Equal(strings.ToUpper(mac)))
+							Expect(states[0].Attributes["mac"]).To(Equal(strings.ToUpper(mac)))
+							Expect(states[0].Attributes["ip"]).To(Equal(ip))
+							return nil
+						},
 					},
 				},
 				CheckDestroy: func(s *terraform.State) error {

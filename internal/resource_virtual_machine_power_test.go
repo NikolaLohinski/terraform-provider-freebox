@@ -214,11 +214,17 @@ var _ = Describe(`resource "freebox_virtual_machine_power" { ... }`, func() {
 				}
 			`
 
+			var vmID int64
+
 			resource.UnitTest(GinkgoT(), resource.TestCase{
 				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 				Steps: []resource.TestStep{
 					{
 						Config: vmOnlyConfig,
+						Check: func(s *terraform.State) error {
+							vmID = vmIDFromState(s)
+							return nil
+						},
 					},
 					{
 						Config:       initialConfig,
@@ -228,16 +234,21 @@ var _ = Describe(`resource "freebox_virtual_machine_power" { ... }`, func() {
 							return s.RootModule().Resources["freebox_virtual_machine."+vmResourceName].Primary.Attributes["id"], nil
 						},
 						ImportStatePersist: true,
-						Check: resource.ComposeAggregateTestCheckFunc(
-							resource.TestCheckResourceAttr("freebox_virtual_machine_power."+powerResourceName, "power_state", types.RunningStatus),
-							resource.TestCheckResourceAttr("freebox_virtual_machine_power."+powerResourceName, "timeouts.kill", "30s"),
-							func(s *terraform.State) error {
-								vmID := vmIDFromState(s)
-								Expect(s.RootModule().Resources["freebox_virtual_machine_power."+powerResourceName].Primary.Attributes["id"]).To(Equal(strconv.FormatInt(vmID, 10)))
-								Expect(s.RootModule().Resources["freebox_virtual_machine_power."+powerResourceName].Primary.Attributes["vm_id"]).To(Equal(strconv.FormatInt(vmID, 10)))
-								return nil
-							},
-						),
+						ImportStateCheck: func(states []*terraform.InstanceState) error {
+							var powerState *terraform.InstanceState
+							for _, st := range states {
+								if st.Ephemeral.Type == "freebox_virtual_machine_power" {
+									powerState = st
+									break
+								}
+							}
+							Expect(powerState).ToNot(BeNil(), "expected imported freebox_virtual_machine_power state")
+							Expect(powerState.ID).To(Equal(strconv.FormatInt(vmID, 10)))
+							Expect(powerState.Attributes["vm_id"]).To(Equal(strconv.FormatInt(vmID, 10)))
+							Expect(powerState.Attributes["power_state"]).To(Equal(types.RunningStatus))
+							Expect(powerState.Attributes["timeouts.kill"]).To(Equal("30s"))
+							return nil
+						},
 					},
 				},
 				CheckDestroy: func(s *terraform.State) error {

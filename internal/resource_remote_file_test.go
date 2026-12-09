@@ -249,6 +249,34 @@ var _ = Context(`resource "freebox_remote_file" { ... }`, func() {
 					},
 				})
 			})
+
+			Context("for a URL with a seeded hash override", func() {
+				BeforeEach(func(ctx SpecContext) {
+					filename := resourceName + ".raw.xz"
+					exampleFile = file{
+						filename:              filename,
+						directory:             existingDisk.directory,
+						filepath:              path.Join(root, existingDisk.directory, filename),
+						digest:                "sha256:" + strings.Repeat("b", 64),
+						source_url_or_content: "https://factory.talos.dev/image/376567988ad370138ad8b2698212367b8edcb69b5fd68c80be1f2ec7d603b4ba/v1.9.4/nocloud-arm64.raw.xz",
+					}
+				})
+
+				It("should fail with bad hash and not write the file", func(ctx SpecContext) {
+					resource.UnitTest(GinkgoT(), resource.TestCase{
+						ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+						Steps: []resource.TestStep{
+							{
+								Config:      initialConfig,
+								ExpectError: regexp.MustCompile(regexp.QuoteMeta(string(freeboxTypes.DownloadTaskErrorBadHash))),
+							},
+						},
+					})
+
+					_, err := freeboxClient.GetFileInfo(ctx, exampleFile.filepath)
+					Expect(err).To(MatchError(client.ErrPathNotFound), "file %s should not exist", exampleFile.filepath)
+				})
+			})
 		})
 
 		Context("from a remote file", func() {
