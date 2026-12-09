@@ -6,10 +6,14 @@ import (
 	"regexp"
 
 	"github.com/MakeNowJust/heredoc"
+	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/nikolalohinski/terraform-provider-freebox/internal"
+	"github.com/nikolalohinski/terraform-provider-freebox/internal/mock"
 	"github.com/onsi/gomega/ghttp"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -40,11 +44,39 @@ var _ = Context("provider freebox", func() {
 			}, key, prev, hadPrev)
 		}
 	})
-	Context("when NewProviderWithClient is called with a nil client", func() {
+	Context("when WithClient is called with a nil client", func() {
 		It("should panic immediately", func() {
 			Expect(func() {
-				internal.NewProviderWithClient("test", nil)
-			}).To(PanicWith("NewProviderWithClient: client must not be nil"))
+				internal.NewProvider("test", internal.WithClient(nil))()
+			}).To(PanicWith("WithClient: client must not be nil"))
+		})
+	})
+	Context("when WithClient is provided a client", func() {
+		It("should inject that exact client during Configure", func(ctx SpecContext) {
+			injected := mock.New()
+			p := internal.NewProvider("test", internal.WithClient(injected))()
+
+			var schemaResp provider.SchemaResponse
+			p.Schema(ctx, provider.SchemaRequest{}, &schemaResp)
+			Expect(schemaResp.Diagnostics.HasError()).To(BeFalse())
+
+			cfgType := schemaResp.Schema.Type().TerraformType(ctx)
+			var configureResp provider.ConfigureResponse
+			p.Configure(ctx, provider.ConfigureRequest{
+				Config: tfsdk.Config{
+					Raw: tftypes.NewValue(cfgType, map[string]tftypes.Value{
+						"endpoint":    tftypes.NewValue(tftypes.String, nil),
+						"api_version": tftypes.NewValue(tftypes.String, nil),
+						"app_id":      tftypes.NewValue(tftypes.String, nil),
+						"token":       tftypes.NewValue(tftypes.String, nil),
+					}),
+					Schema: schemaResp.Schema,
+				},
+			}, &configureResp)
+
+			Expect(configureResp.Diagnostics).To(BeEmpty())
+			Expect(configureResp.DataSourceData).To(BeIdenticalTo(injected))
+			Expect(configureResp.ResourceData).To(BeIdenticalTo(injected))
 		})
 	})
 	Context("when the endpoint is invalid", func() {

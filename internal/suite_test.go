@@ -27,7 +27,7 @@ func TestProvider(t *testing.T) {
 var (
 	testAccProtoV6ProviderFactories = map[string]func() (tfprotov6.ProviderServer, error){
 		"freebox": func() (tfprotov6.ProviderServer, error) {
-			return providerserver.NewProtocol6WithError(internal.NewProviderWithClient("test", freeboxClient)())()
+			return providerserver.NewProtocol6WithError(internal.NewProvider("test", internal.WithClient(freeboxClient))())()
 		},
 	}
 	appID         string

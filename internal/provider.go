@@ -160,26 +160,34 @@ func (p *freeboxProvider) DataSources(ctx context.Context) []func() datasource.D
 	}
 }
 
-func NewProvider(version string) func() provider.Provider {
-	return func() provider.Provider {
-		return &freeboxProvider{
-			version: version,
-		}
+// Option configures a freeboxProvider created by NewProvider.
+type Option func(*freeboxProvider)
+
+// WithClient returns an Option that injects c into every resource and data
+// source during Configure, bypassing live Freebox client initialization.
+// Intended for tests. It panics if c is nil.
+func WithClient(c client.Client) Option {
+	if c == nil {
+		panic("WithClient: client must not be nil")
+	}
+
+	return func(p *freeboxProvider) {
+		p.client = c
 	}
 }
 
-// NewProviderWithClient returns a provider constructor that injects c into
-// every resource and data source during Configure, bypassing live Freebox
-// client initialization. Intended for tests. It panics if c is nil.
-func NewProviderWithClient(version string, c client.Client) func() provider.Provider {
-	if c == nil {
-		panic("NewProviderWithClient: client must not be nil")
-	}
-
+// NewProvider returns a Terraform provider constructor for the given version,
+// applying any optional functional configuration.
+func NewProvider(version string, opts ...Option) func() provider.Provider {
 	return func() provider.Provider {
-		return &freeboxProvider{
+		p := &freeboxProvider{
 			version: version,
-			client:  c,
 		}
+		for _, opt := range opts {
+			if opt != nil {
+				opt(p)
+			}
+		}
+		return p
 	}
 }
