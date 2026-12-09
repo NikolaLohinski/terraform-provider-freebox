@@ -453,3 +453,104 @@ func TestDownloadsAndUploads(t *testing.T) {
 		t.Fatalf("expected ErrTaskNotFound after DeleteUploadTask, got %v", err)
 	}
 }
+
+func TestFilesystemOverlappingAncestorDescendantRejected(t *testing.T) {
+	ctx := context.Background()
+	c := mock.New()
+
+	c.SeedFile("/Freebox/a/b/file.txt", []byte("keep-me"), "text/plain")
+
+	// Copying descendant onto ancestor must fail without panicking or deleting source.
+	copyTask, err := c.CopyFiles(ctx, []string{"/Freebox/a/b"}, "/Freebox/a", types.FileCopyModeOverwrite)
+	if err != nil || copyTask.State != types.FileTaskStateFailed || copyTask.Error != types.FileTaskErrorCopyIntoItself {
+		t.Fatalf("expected CopyFiles onto ancestor to fail with CopyIntoItself, got %+v, %v", copyTask, err)
+	}
+	if _, err := c.GetFileInfo(ctx, "/Freebox/a/b/file.txt"); err != nil {
+		t.Fatalf("source descendant should remain intact after failed copy: %v", err)
+	}
+
+	// Moving descendant onto ancestor must also fail without panicking or deleting source.
+	moveTask, err := c.MoveFiles(ctx, []string{"/Freebox/a/b"}, "/Freebox/a", types.FileMoveModeOverwrite)
+	if err != nil || moveTask.State != types.FileTaskStateFailed || moveTask.Error != types.FileTaskErrorCopyIntoItself {
+		t.Fatalf("expected MoveFiles onto ancestor to fail with CopyIntoItself, got %+v, %v", moveTask, err)
+	}
+	if _, err := c.GetFileInfo(ctx, "/Freebox/a/b/file.txt"); err != nil {
+		t.Fatalf("source descendant should remain intact after failed move: %v", err)
+	}
+
+	// Copying ancestor into descendant or onto root must also fail cleanly.
+	intoChild, err := c.CopyFiles(ctx, []string{"/Freebox/a"}, "/Freebox/a/b/sub", types.FileCopyModeOverwrite)
+	if err != nil || intoChild.State != types.FileTaskStateFailed || intoChild.Error != types.FileTaskErrorCopyIntoItself {
+		t.Fatalf("expected CopyFiles into descendant to fail with CopyIntoItself, got %+v, %v", intoChild, err)
+	}
+	ontoRoot, err := c.MoveFiles(ctx, []string{"/Freebox/a"}, "/", types.FileMoveModeOverwrite)
+	if err != nil || ontoRoot.State != types.FileTaskStateFailed || ontoRoot.Error != types.FileTaskErrorCopyIntoItself {
+		t.Fatalf("expected MoveFiles onto root to fail with CopyIntoItself, got %+v, %v", ontoRoot, err)
+	}
+	if _, err := c.GetFileInfo(ctx, "/Freebox/a/b/file.txt"); err != nil {
+		t.Fatalf("source tree should remain intact: %v", err)
+	}
+}
+
+func TestUploadCancelAndSinglePublishSemantics(t *testing.T) {
+	ctx := context.Background()
+	c := mock.New()
+
+	// 1. Writing after CancelUploadTask must fail and must not publish the file or flip status to done.
+	writer, cancelID, err := c.FileUploadStart(ctx, types.FileUploadStartActionInput{
+		Size:     10,
+		Dirname:  types.Base64Path("/Freebox/Uploads"),
+		Filename: "canceled.txt",
+		Force:    types.FileUploadStartActionForceOverwrite,
+	})
+	if err != nil {
+		t.Fatalf("FileUploadStart cancel test: %v", err)
+	}
+	if err := c.CancelUploadTask(ctx, cancelID); err != nil {
+		t.Fatalf("CancelUploadTask: %v", err)
+	}
+	if _, err := writer.Write([]byte("0123456789")); err == nil {
+		t.Fatal("expected Write after CancelUploadTask to return an error")
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("Close after cancel: %v", err)
+	}
+	task, err := c.GetUploadTask(ctx, cancelID)
+	if err != nil || task.Status != types.UploadTaskStatusCancelled {
+		t.Fatalf("expected task to remain canceled, got %+v, %v", task, err)
+	}
+	if _, err := c.GetFileInfo(ctx, "/Freebox/Uploads/canceled.txt"); !errors.Is(err, client.ErrPathNotFound) {
+		t.Fatalf("expected canceled upload not to publish file, got %v", err)
+	}
+
+	// 2. Completion is a one-time transition: extra writes fail and Close does not republish a deleted file.
+	payload := []byte("done-once!")
+	w2, doneID, err := c.FileUploadStart(ctx, types.FileUploadStartActionInput{
+		Size:     len(payload),
+		Dirname:  types.Base64Path("/Freebox/Uploads"),
+		Filename: "once.txt",
+		Force:    types.FileUploadStartActionForceOverwrite,
+	})
+	if err != nil {
+		t.Fatalf("FileUploadStart done-once test: %v", err)
+	}
+	if _, err := w2.Write(payload); err != nil {
+		t.Fatalf("Write full payload: %v", err)
+	}
+	if _, err := w2.Write([]byte("extra")); err == nil {
+		t.Fatal("expected Write after completion to return an error")
+	}
+	doneTask, err := c.GetUploadTask(ctx, doneID)
+	if err != nil || doneTask.Status != types.UploadTaskStatusDone {
+		t.Fatalf("expected UploadTaskStatusDone, got %+v, %v", doneTask, err)
+	}
+	if _, err := c.RemoveFiles(ctx, []string{"/Freebox/Uploads/once.txt"}); err != nil {
+		t.Fatalf("RemoveFiles after publish: %v", err)
+	}
+	if err := w2.Close(); err != nil {
+		t.Fatalf("Close after completion: %v", err)
+	}
+	if _, err := c.GetFileInfo(ctx, "/Freebox/Uploads/once.txt"); !errors.Is(err, client.ErrPathNotFound) {
+		t.Fatalf("expected Close not to recreate deleted file, got %v", err)
+	}
+}

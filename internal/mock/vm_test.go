@@ -2,6 +2,7 @@ package mock_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -271,5 +272,124 @@ func TestVirtualDisksLifecycleResizeAndErrors(t *testing.T) {
 	}
 	if _, err := c.GetVirtualDiskTask(ctx, resizeTaskID); !errors.Is(err, client.ErrTaskNotFound) {
 		t.Fatalf("expected ErrTaskNotFound after DeleteVirtualDiskTask, got %v", err)
+	}
+}
+
+func TestEventSubscribersReceiveIsolatedPayloadSlices(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	c := mock.New()
+	desc := types.EventDescription{
+		Source: types.EventSourceVM,
+		Name:   types.EventStateChanged,
+	}
+
+	sub1, err := c.ListenEvents(ctx, []types.EventDescription{desc})
+	if err != nil {
+		t.Fatalf("ListenEvents sub1: %v", err)
+	}
+	sub2, err := c.ListenEvents(ctx, []types.EventDescription{desc})
+	if err != nil {
+		t.Fatalf("ListenEvents sub2: %v", err)
+	}
+
+	original := `{"id":7,"status":"running"}`
+	callerBuf := json.RawMessage([]byte(original))
+	c.EmitRawEvent(desc, types.Event{
+		Notification: types.WebSocketNotification{
+			Action:  types.WebSocketAction(desc.String()),
+			Success: true,
+			Source:  desc.Source,
+			Event:   desc.Name,
+			Result:  callerBuf,
+		},
+	})
+	// Mutating caller's slice after EmitRawEvent must not corrupt delivered events.
+	callerBuf[0] = 'X'
+
+	ev1 := <-sub1
+	if string(ev1.Notification.Result) != original {
+		t.Fatalf("sub1 saw caller mutation: got %q, want %q", string(ev1.Notification.Result), original)
+	}
+	// Mutating sub1's slice must not affect sub2's delivered event.
+	ev1.Notification.Result[0] = 'Y'
+
+	ev2 := <-sub2
+	if string(ev2.Notification.Result) != original {
+		t.Fatalf("sub2 saw sub1 mutation: got %q, want %q", string(ev2.Notification.Result), original)
+	}
+
+	// Verify EmitEvent also delivers isolated slices to each subscriber.
+	if err := c.EmitEvent(desc, types.VmStateChange{ID: 9, Status: types.StoppedStatus}); err != nil {
+		t.Fatalf("EmitEvent: %v", err)
+	}
+	emitted1 := <-sub1
+	emitted1.Notification.Result[0] = 'Z'
+	emitted2 := <-sub2
+	change, err := emitted2.Notification.VmStateChange()
+	if err != nil || change.ID != 9 || change.Status != types.StoppedStatus {
+		t.Fatalf("sub2 failed to decode isolated EmitEvent payload: %+v, %v", change, err)
+	}
+}
+
+func TestOverwriteVirtualDiskWithNormalFileInvalidatesMetadata(t *testing.T) {
+	ctx := context.Background()
+	c := mock.New()
+
+	diskPath := "/Freebox/VMs/replaced.qcow2"
+	if _, err := c.CreateVirtualDisk(ctx, types.VirtualDisksCreatePayload{
+		DiskPath: types.Base64Path(diskPath),
+		Size:     4 * 1024 * 1024,
+		DiskType: types.QCow2Disk,
+	}); err != nil {
+		t.Fatalf("CreateVirtualDisk: %v", err)
+	}
+	if _, err := c.GetVirtualDiskInfo(ctx, diskPath); err != nil {
+		t.Fatalf("expected virtual disk info before overwrite: %v", err)
+	}
+
+	// Overwrite via upload must invalidate virtual disk metadata while preserving the new file.
+	content := []byte("plain-text-upload")
+	w, _, err := c.FileUploadStart(ctx, types.FileUploadStartActionInput{
+		Size:     len(content),
+		Dirname:  types.Base64Path("/Freebox/VMs"),
+		Filename: "replaced.qcow2",
+		Force:    types.FileUploadStartActionForceOverwrite,
+	})
+	if err != nil {
+		t.Fatalf("FileUploadStart: %v", err)
+	}
+	if _, err := w.Write(content); err != nil {
+		t.Fatalf("upload Write: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("upload Close: %v", err)
+	}
+	if info, err := c.GetFileInfo(ctx, diskPath); err != nil || info.SizeBytes != uint64(len(content)) {
+		t.Fatalf("expected overwritten normal file, got %+v, %v", info, err)
+	}
+	if _, err := c.GetVirtualDiskInfo(ctx, diskPath); !errors.Is(err, client.ErrPathNotFound) {
+		t.Fatalf("expected stale virtual disk metadata to be invalidated after upload, got %v", err)
+	}
+
+	// Overwrite via download must also invalidate virtual disk metadata.
+	c.SeedVirtualDisk(diskPath, types.VirtualDiskInfo{Type: types.QCow2Disk, VirtualSize: 4096})
+	if _, err := c.AddDownloadTask(ctx, types.DownloadRequest{
+		DownloadURLs:      []string{"https://example.test/not-a-disk.txt"},
+		DownloadDirectory: "/Freebox/VMs",
+		Filename:          "replaced.qcow2",
+	}); err != nil {
+		t.Fatalf("AddDownloadTask: %v", err)
+	}
+	if _, err := c.GetVirtualDiskInfo(ctx, diskPath); !errors.Is(err, client.ErrPathNotFound) {
+		t.Fatalf("expected stale virtual disk metadata to be invalidated after download, got %v", err)
+	}
+
+	// Overwrite via SeedFile must also invalidate virtual disk metadata.
+	c.SeedVirtualDisk(diskPath, types.VirtualDiskInfo{Type: types.QCow2Disk, VirtualSize: 4096})
+	c.SeedFile(diskPath, []byte("normal"), "text/plain")
+	if _, err := c.GetVirtualDiskInfo(ctx, diskPath); !errors.Is(err, client.ErrPathNotFound) {
+		t.Fatalf("expected stale virtual disk metadata to be invalidated after SeedFile, got %v", err)
 	}
 }

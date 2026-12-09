@@ -104,6 +104,16 @@ func (c *Client) emitEventLocked(desc types.EventDescription, result any) {
 	})
 }
 
+func cloneEvent(event types.Event) types.Event {
+	out := event
+	if event.Notification.Result != nil {
+		raw := make(json.RawMessage, len(event.Notification.Result))
+		copy(raw, event.Notification.Result)
+		out.Notification.Result = raw
+	}
+	return out
+}
+
 func (c *Client) emitRawEventLocked(desc types.EventDescription, event types.Event) {
 	key := desc.String()
 	for _, sub := range c.subscribers {
@@ -116,7 +126,7 @@ func (c *Client) emitRawEventLocked(desc types.EventDescription, event types.Eve
 			}
 		}
 		select {
-		case sub.ch <- event:
+		case sub.ch <- cloneEvent(event):
 		default:
 		}
 	}

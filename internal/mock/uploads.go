@@ -3,6 +3,7 @@ package mock
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"sort"
 	"time"
@@ -23,6 +24,7 @@ type uploadWriter struct {
 	filename  string
 	buf       bytes.Buffer
 	closed    bool
+	published bool
 }
 
 func (w *uploadWriter) Write(p []byte) (int, error) {
@@ -38,12 +40,17 @@ func (w *uploadWriter) Write(p []byte) (int, error) {
 		return 0, client.ErrTaskNotFound
 	}
 
+	if entry.task.Status != types.UploadTaskStatusInProgress {
+		return 0, fmt.Errorf("upload task %d is %s", w.taskID, entry.task.Status)
+	}
+
 	n, err := w.buf.Write(p)
 	entry.task.Uploaded += int64(n)
 	entry.task.LastUpdate = types.Timestamp{Time: time.Now().UTC()}
 
-	if entry.task.Size > 0 && entry.task.Uploaded >= entry.task.Size {
+	if entry.task.Size > 0 && entry.task.Uploaded >= entry.task.Size && !w.published {
 		entry.task.Status = types.UploadTaskStatusDone
+		w.published = true
 		w.c.writeFileLocked(w.targetKey, w.buf.Bytes(), detectContentType(w.filename))
 	}
 
@@ -64,11 +71,11 @@ func (w *uploadWriter) Close() error {
 		return nil
 	}
 
-	entry.task.LastUpdate = types.Timestamp{Time: time.Now().UTC()}
-
-	if entry.task.Status == types.UploadTaskStatusCancelled {
+	if entry.task.Status != types.UploadTaskStatusInProgress {
 		return nil
 	}
+
+	entry.task.LastUpdate = types.Timestamp{Time: time.Now().UTC()}
 
 	if entry.task.Size > 0 && entry.task.Uploaded < entry.task.Size {
 		entry.task.Status = types.UploadTaskStatusCancelled
@@ -76,7 +83,10 @@ func (w *uploadWriter) Close() error {
 	}
 
 	entry.task.Status = types.UploadTaskStatusDone
-	w.c.writeFileLocked(w.targetKey, w.buf.Bytes(), detectContentType(w.filename))
+	if !w.published {
+		w.published = true
+		w.c.writeFileLocked(w.targetKey, w.buf.Bytes(), detectContentType(w.filename))
+	}
 	return nil
 }
 
