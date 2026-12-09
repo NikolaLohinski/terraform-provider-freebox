@@ -47,7 +47,7 @@ var _ = Context("provider freebox", func() {
 	Context("when WithClient is called with a nil client", func() {
 		It("should panic immediately", func() {
 			Expect(func() {
-				internal.NewProvider("test", internal.WithClient(nil))()
+				internal.WithClient(nil)
 			}).To(PanicWith("WithClient: client must not be nil"))
 		})
 	})
