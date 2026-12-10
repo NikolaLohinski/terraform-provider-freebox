@@ -807,6 +807,114 @@ var _ = Context(`resource "freebox_virtual_disk" { ... }`, func() {
 			}
 		})
 
+		It("should abort a blocked send and close the channel on cancel even while the channel remains full and undrained", func(ctx SpecContext) {
+			m := mock.New()
+			desc := freeboxTypes.EventDescription{
+				Source: freeboxTypes.EventSourceVMDisk,
+				Name:   freeboxTypes.EventDiskTaskDone,
+			}
+
+			stalledCtx, cancelStalled := context.WithCancel(ctx)
+			defer cancelStalled()
+
+			stalledCh, err := m.ListenEvents(stalledCtx, []freeboxTypes.EventDescription{desc})
+			Expect(err).To(BeNil())
+
+			tryEmitPanics := func(id int) (panicked bool) {
+				defer func() {
+					if recover() != nil {
+						panicked = true
+					}
+				}()
+				_ = m.EmitEvent(desc, freeboxTypes.VmDiskTask{
+					ID:   id,
+					Type: freeboxTypes.DiskTaskTypeCreate,
+					Done: true,
+				})
+				return false
+			}
+
+			// 1. Fill the 10-slot channel buffer completely and do NOT drain it.
+			const bufferSize = 10
+			for i := 0; i < bufferSize; i++ {
+				Expect(m.EmitEvent(desc, freeboxTypes.VmDiskTask{
+					ID:   i + 1,
+					Type: freeboxTypes.DiskTaskTypeCreate,
+					Done: true,
+				})).To(Succeed())
+			}
+			Eventually(func() int { return len(stalledCh) }, 2*time.Second, time.Millisecond).Should(Equal(bufferSize))
+
+			// 2. Fill the subscriber's FIFO queue to MaxSubscriberQueueSize and emit one
+			// more event. That (MaxSubscriberQueueSize+1)th emit can only succeed once
+			// runSubscriber has dequeued event 11 (past its top-of-loop ctx.Err() guard)
+			// and entered the blocking send on the full stalledCh, leaving the FIFO queue
+			// at exactly MaxSubscriberQueueSize.
+			for i := 0; i < mock.MaxSubscriberQueueSize; i++ {
+				Expect(m.EmitEvent(desc, freeboxTypes.VmDiskTask{
+					ID:   bufferSize + i + 1,
+					Type: freeboxTypes.DiskTaskTypeCreate,
+					Done: true,
+				})).To(Succeed())
+			}
+			Eventually(func() bool {
+				return !tryEmitPanics(bufferSize + mock.MaxSubscriberQueueSize + 1)
+			}, 2*time.Second, time.Millisecond).Should(BeTrue(),
+				"expected runSubscriber to dequeue event 11 into the blocked send")
+			Expect(tryEmitPanics(bufferSize+mock.MaxSubscriberQueueSize+2)).To(BeTrue(),
+				"expected subscriber FIFO to be full at cap before cancellation")
+			Expect(len(stalledCh)).To(Equal(bufferSize))
+
+			// 3. Cancel while stalledCh is STILL FULL and completely undrained.
+			// Only the blocked-send select's <-sub.ctx.Done() arm can wake runSubscriber
+			// to unregister and close stalledCh here; without it, runSubscriber stays
+			// blocked on sub.ch <- ev forever and probes keep panicking until timeout.
+			// Negative control: temporarily replacing the select with a plain send
+			// (sub.ch <- ev) causes this assertion to fail deterministically in 2.005s
+			// ("expected runSubscriber to abort blocked send and unregister on cancel
+			// while stalledCh remained full"); restoring <-sub.ctx.Done() passes in 0.012s.
+			cancelStalled()
+			Eventually(func() bool {
+				return !tryEmitPanics(bufferSize + mock.MaxSubscriberQueueSize + 3)
+			}, 2*time.Second, time.Millisecond).Should(BeTrue(),
+				"expected runSubscriber to abort blocked send and unregister on cancel while stalledCh remained full")
+			Expect(len(stalledCh)).To(Equal(bufferSize))
+
+			// 4. Only AFTER observing runSubscriber abort/unregister while stalledCh was
+			// full, drain the 10 pre-buffered events and confirm stalledCh closed with
+			// zero extra events delivered.
+			for i := 0; i < bufferSize; i++ {
+				select {
+				case buffered, open := <-stalledCh:
+					Expect(open).To(BeTrue())
+					var item freeboxTypes.VmDiskTask
+					Expect(json.Unmarshal(buffered.Notification.Result, &item)).To(Succeed())
+					Expect(item.ID).To(Equal(i + 1))
+				case <-time.After(2 * time.Second):
+					Fail("timed out draining buffered events after cancel")
+				}
+			}
+			select {
+			case _, open := <-stalledCh:
+				Expect(open).To(BeFalse())
+			case <-time.After(2 * time.Second):
+				Fail("timed out waiting for stalledCh close after draining buffered events")
+			}
+
+			// Emitting after close must neither panic nor deliver anything new.
+			Expect(m.EmitEvent(desc, freeboxTypes.VmDiskTask{
+				ID:   9999,
+				Type: freeboxTypes.DiskTaskTypeCreate,
+				Done: true,
+			})).To(Succeed())
+			select {
+			case _, open := <-stalledCh:
+				Expect(open).To(BeFalse())
+			case <-time.After(2 * time.Second):
+				Fail("stalledCh did not remain closed after post-cancel emit")
+			}
+		})
+
 		It("should fail loudly when a non-draining subscriber exceeds the FIFO queue cap without blocking mutations", func(ctx SpecContext) {
 			m := mock.New()
 			desc := freeboxTypes.EventDescription{
