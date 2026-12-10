@@ -1,6 +1,8 @@
 package internal_test
 
 import (
+	"context"
+	"errors"
 	"io"
 	"path"
 	"regexp"
@@ -1020,50 +1022,173 @@ var _ = Context(`resource "freebox_remote_file" { ... }`, func() {
 		})
 	})
 	Context("filesystem transfer destination ancestor validation", func() {
-		It("should reject copy and move under a regular file ancestor without removing the source", func(ctx SpecContext) {
+		type treeNode struct {
+			typeName string
+			content  string
+		}
+		snapshotTree := func(ctx context.Context, m *mock.Client, dir string) map[string]treeNode {
+			out := make(map[string]treeNode)
+			var walk func(string)
+			walk = func(curr string) {
+				entries, err := m.ListFiles(ctx, curr)
+				Expect(err).To(BeNil())
+				for _, e := range entries {
+					p := string(e.Path)
+					if e.Type == types.FileTypeDirectory {
+						out[p] = treeNode{typeName: string(e.Type)}
+						walk(p)
+					} else {
+						f, err := m.GetFile(ctx, p)
+						Expect(err).To(BeNil())
+						b, err := io.ReadAll(f.Content)
+						Expect(err).To(BeNil())
+						out[p] = treeNode{typeName: string(e.Type), content: string(b)}
+					}
+				}
+			}
+			walk(dir)
+			return out
+		}
+
+		assertDestinationConflictAPIError := func(err error) {
+			Expect(err).To(HaveOccurred())
+			Expect(errors.Is(err, client.ErrDestinationConflict)).To(BeFalse())
+			var apiErr *client.APIError
+			Expect(errors.As(err, &apiErr)).To(BeTrue())
+			Expect(apiErr).To(BeAssignableToTypeOf(&client.APIError{}))
+			Expect(apiErr.Code).To(Equal("destination_conflict"))
+		}
+
+		It("should enforce per-method errors on non-directory destination ancestors without mutating state", func(ctx SpecContext) {
 			m := mock.New()
-			srcPath := path.Join(root, "source")
+			srcPath := path.Join(root, "source.tar")
 			plainFilePath := path.Join(root, "plain-file")
 			srcBytes := []byte("important-source-bytes")
 
-			m.SeedFile(srcPath, srcBytes, "text/plain")
-			m.SeedFile(plainFilePath, []byte("regular-file"), "text/plain")
+			Expect(m.SeedFile(srcPath, srcBytes, "application/x-tar")).To(Succeed())
+			Expect(m.SeedFile(plainFilePath, []byte("regular-file"), "text/plain")).To(Succeed())
+			before := snapshotTree(ctx, m, root)
 
 			childDst := path.Join(plainFilePath, "child")
-			copyTask, err := m.CopyFiles(ctx, []string{srcPath}, childDst, freeboxTypes.FileCopyModeOverwrite)
-			Expect(err).To(BeNil())
-			Expect(copyTask.State).To(Equal(freeboxTypes.FileTaskStateFailed))
-			Expect(copyTask.Error).To(Equal(freeboxTypes.FileTaskErrorDestIsNotDir))
-
-			_, err = m.GetFileInfo(ctx, childDst)
-			Expect(err).To(MatchError(client.ErrPathNotFound))
-
-			moveTask, err := m.MoveFiles(ctx, []string{srcPath}, childDst, freeboxTypes.FileMoveModeOverwrite)
-			Expect(err).To(BeNil())
-			Expect(moveTask.State).To(Equal(freeboxTypes.FileTaskStateFailed))
-			Expect(moveTask.Error).To(Equal(freeboxTypes.FileTaskErrorDestIsNotDir))
-
 			nestedDst := path.Join(plainFilePath, "nested", "child")
-			nestedMoveTask, err := m.MoveFiles(ctx, []string{srcPath}, nestedDst, freeboxTypes.FileMoveModeOverwrite)
-			Expect(err).To(BeNil())
-			Expect(nestedMoveTask.State).To(Equal(freeboxTypes.FileTaskStateFailed))
-			Expect(nestedMoveTask.Error).To(Equal(freeboxTypes.FileTaskErrorDestIsNotDir))
 
-			_, err = m.GetFileInfo(ctx, path.Join(plainFilePath, "nested"))
+			// CopyFiles does not map destination_conflict -> wrapped *client.APIError.
+			_, err := m.CopyFiles(ctx, []string{srcPath}, childDst, freeboxTypes.FileCopyModeOverwrite)
+			assertDestinationConflictAPIError(err)
+			Expect(snapshotTree(ctx, m, root)).To(Equal(before))
+
+			// MoveFiles maps destination_conflict -> client.ErrDestinationConflict.
+			_, err = m.MoveFiles(ctx, []string{srcPath}, childDst, freeboxTypes.FileMoveModeOverwrite)
+			Expect(err).To(MatchError(client.ErrDestinationConflict))
+			Expect(errors.Is(err, client.ErrDestinationConflict)).To(BeTrue())
+			Expect(snapshotTree(ctx, m, root)).To(Equal(before))
+
+			_, err = m.MoveFiles(ctx, []string{srcPath}, nestedDst, freeboxTypes.FileMoveModeOverwrite)
+			Expect(err).To(MatchError(client.ErrDestinationConflict))
+			Expect(snapshotTree(ctx, m, root)).To(Equal(before))
+
+			// CreateDirectory maps destination_conflict -> client.ErrDestinationConflict.
+			_, err = m.CreateDirectory(ctx, plainFilePath, "child")
+			Expect(err).To(MatchError(client.ErrDestinationConflict))
+			Expect(errors.Is(err, client.ErrDestinationConflict)).To(BeTrue())
+			Expect(snapshotTree(ctx, m, root)).To(Equal(before))
+
+			_, err = m.CreateDirectory(ctx, path.Join(plainFilePath, "nested"), "child")
+			Expect(err).To(MatchError(client.ErrDestinationConflict))
+			Expect(snapshotTree(ctx, m, root)).To(Equal(before))
+
+			// ExtractFile does not map destination_conflict -> wrapped *client.APIError.
+			_, err = m.ExtractFile(ctx, freeboxTypes.ExtractFilePayload{
+				Src:           freeboxTypes.Base64Path(srcPath),
+				Dst:           freeboxTypes.Base64Path(plainFilePath),
+				DeleteArchive: true,
+				Overwrite:     true,
+			})
+			assertDestinationConflictAPIError(err)
+			Expect(snapshotTree(ctx, m, root)).To(Equal(before))
+
+			_, err = m.ExtractFile(ctx, freeboxTypes.ExtractFilePayload{
+				Src:           freeboxTypes.Base64Path(srcPath),
+				Dst:           freeboxTypes.Base64Path(nestedDst),
+				DeleteArchive: true,
+				Overwrite:     true,
+			})
+			assertDestinationConflictAPIError(err)
+			Expect(snapshotTree(ctx, m, root)).To(Equal(before))
+		})
+
+		It("should reject overlapping batch transfers cleanly with per-method errors and zero mutation", func(ctx SpecContext) {
+			m := mock.New()
+			dirA := path.Join(root, "dirA")
+			dirB := path.Join(root, "dirB")
+			childInA := path.Join(dirA, "child")
+			Expect(m.SeedFile(path.Join(childInA, "leaf.txt"), []byte("leaf"), "text/plain")).To(Succeed())
+			Expect(m.SeedFile(path.Join(dirA, "same.txt"), []byte("from-A"), "text/plain")).To(Succeed())
+			Expect(m.SeedFile(path.Join(dirB, "same.txt"), []byte("from-B"), "text/plain")).To(Succeed())
+			before := snapshotTree(ctx, m, root)
+
+			// Destination parents intentionally do not exist so we verify the rejected
+			// call does not create any intermediate parent directories either.
+			cases := []struct {
+				name    string
+				sources []string
+				dst     string
+			}{
+				{
+					name:    "source-inside-source",
+					sources: []string{dirA, childInA},
+					dst:     path.Join(root, "uncreated-parent", "src-in-src"),
+				},
+				{
+					name:    "destination-inside-source",
+					sources: []string{dirA, dirB},
+					dst:     path.Join(dirA, "uncreated-sub", "dst-in-src"),
+				},
+				{
+					name:    "duplicate-destination",
+					sources: []string{path.Join(dirA, "same.txt"), path.Join(dirB, "same.txt")},
+					dst:     path.Join(root, "uncreated-parent", "dup-dst"),
+				},
+				{
+					name:    "duplicate-source",
+					sources: []string{dirA, dirA},
+					dst:     path.Join(root, "uncreated-parent", "dup-src"),
+				},
+			}
+
+			for _, tc := range cases {
+				By("MoveFiles: " + tc.name)
+				_, err := m.MoveFiles(ctx, tc.sources, tc.dst, freeboxTypes.FileMoveModeOverwrite)
+				Expect(err).To(MatchError(client.ErrDestinationConflict))
+				Expect(errors.Is(err, client.ErrDestinationConflict)).To(BeTrue())
+				Expect(snapshotTree(ctx, m, root)).To(Equal(before))
+
+				By("CopyFiles: " + tc.name)
+				_, err = m.CopyFiles(ctx, tc.sources, tc.dst, freeboxTypes.FileCopyModeOverwrite)
+				assertDestinationConflictAPIError(err)
+				Expect(snapshotTree(ctx, m, root)).To(Equal(before))
+			}
+		})
+
+		It("should fail loudly when fixture seeders target a non-directory parent", func(ctx SpecContext) {
+			m := mock.New()
+			plainFilePath := path.Join(root, "seed-plain-file")
+			Expect(m.SeedFile(plainFilePath, []byte("file"), "text/plain")).To(Succeed())
+			before := snapshotTree(ctx, m, root)
+
+			Expect(m.SeedFile(path.Join(plainFilePath, "child.txt"), []byte("bad"), "text/plain")).To(MatchError(client.ErrDestinationConflict))
+			Expect(m.SeedDirectory(path.Join(plainFilePath, "subdir"))).To(MatchError(client.ErrDestinationConflict))
+			Expect(m.SeedDirectory(plainFilePath)).To(MatchError(client.ErrDestinationConflict))
+
+			diskPath := path.Join(plainFilePath, "disk.qcow2")
+			Expect(m.SeedVirtualDisk(diskPath, freeboxTypes.VirtualDiskInfo{
+				Type:        freeboxTypes.QCow2Disk,
+				VirtualSize: 1024,
+			})).To(MatchError(client.ErrDestinationConflict))
+			_, err := m.GetVirtualDiskInfo(ctx, diskPath)
 			Expect(err).To(MatchError(client.ErrPathNotFound))
-			_, err = m.GetFileInfo(ctx, childDst)
-			Expect(err).To(MatchError(client.ErrPathNotFound))
 
-			plainInfo, err := m.GetFileInfo(ctx, plainFilePath)
-			Expect(err).To(BeNil())
-			Expect(plainInfo.Type).To(BeEquivalentTo(types.FileTypeFile))
-
-			// Source must survive every rejected move untouched.
-			srcFile, err := m.GetFile(ctx, srcPath)
-			Expect(err).To(BeNil())
-			gotBytes, err := io.ReadAll(srcFile.Content)
-			Expect(err).To(BeNil())
-			Expect(gotBytes).To(Equal(srcBytes))
+			Expect(snapshotTree(ctx, m, root)).To(Equal(before))
 		})
 	})
 })

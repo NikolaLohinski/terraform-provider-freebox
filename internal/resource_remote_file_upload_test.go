@@ -1000,11 +1000,31 @@ var _ = Context(`resource "freebox_remote_file" { source_content = ... }`, func(
 			task, err := m.GetUploadTask(ctx, taskID)
 			Expect(err).To(BeNil())
 			Expect(task.Status).To(Equal(types.UploadTaskStatusFailed))
+			Expect(task.Uploaded).To(Equal(int64(3)))
 
 			Expect(writer.Close()).To(Succeed())
 
 			_, err = m.GetFileInfo(ctx, target)
 			Expect(err).To(MatchError(client.ErrPathNotFound))
+		})
+
+		It("should return a wrapped WebSocketResponseError when FileUploadStart hits a non-directory ancestor", func(ctx SpecContext) {
+			m := mock.New()
+			plainFile := path.Join(root, "not-a-dir")
+			Expect(m.SeedFile(plainFile, []byte("file"), "text/plain")).To(Succeed())
+
+			_, _, err := m.FileUploadStart(ctx, types.FileUploadStartActionInput{
+				Size:     4,
+				Dirname:  freeboxTypes.Base64Path(plainFile),
+				Filename: "child.txt",
+				Force:    freeboxTypes.FileUploadStartActionForceOverwrite,
+			})
+			Expect(err).To(HaveOccurred())
+			var wsErr *types.WebSocketResponseError
+			Expect(errors.As(err, &wsErr)).To(BeTrue())
+			Expect(wsErr).To(BeAssignableToTypeOf(&types.WebSocketResponseError{}))
+			Expect(wsErr.ErrorCode).To(Equal("destination_conflict"))
+			Expect(errors.Is(err, client.ErrDestinationConflict)).To(BeFalse())
 		})
 
 		It("should reject writes after cancel and not publish on Close", func(ctx SpecContext) {

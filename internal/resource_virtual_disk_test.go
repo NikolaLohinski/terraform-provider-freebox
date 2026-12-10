@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nikolalohinski/free-go/client"
@@ -586,41 +587,35 @@ var _ = Context(`resource "freebox_virtual_disk" { ... }`, func() {
 				Error: false,
 			})
 
-			taskPolled := make(chan struct{})
-			var once sync.Once
-			m.SetErrorHook(func(_ context.Context, method string) error {
-				if method == "GetVirtualDiskTask" {
-					once.Do(func() { close(taskPolled) })
-				}
-				return nil
-			})
+			observer := &diskTaskObserverClient{
+				Client:          m,
+				pendingObserved: make(chan struct{}),
+			}
 
 			waitCtx, cancelWait := context.WithCancel(ctx)
 			defer cancelWait()
 
 			interval := time.Second
-			timeout := 5 * time.Second
+			timeout := 500 * time.Millisecond
 			doneCh := make(chan diag.Diagnostics, 1)
 			go func() {
-				doneCh <- internal.WaitForTask(waitCtx, m, models.TaskTypeVirtualDisk, taskID, &models.Polling{
+				doneCh <- internal.WaitForTask(waitCtx, observer, models.TaskTypeVirtualDisk, taskID, &models.Polling{
 					Interval: timetypes.NewGoDurationPointerValue(&interval),
 					Timeout:  timetypes.NewGoDurationPointerValue(&timeout),
 				})
 			}()
 
-			// Wait deterministically until ListenEvents has subscribed and GetVirtualDiskTask has been called.
+			// Wait deterministically until GetVirtualDiskTask has actually returned
+			// Done == false (after ListenEvents already subscribed). Because
+			// waitForDiskTask never re-polls GetVirtualDiskTask and the stored task
+			// remains Done == false until after this point, the only way WaitForTask
+			// can return empty diagnostics is by consuming the vm/disk_task_done event.
 			select {
-			case <-taskPolled:
-			case <-time.After(5 * time.Second):
-				Fail("timed out waiting for WaitForTask to poll GetVirtualDiskTask")
+			case <-observer.pendingObserved:
+			case <-time.After(2 * time.Second):
+				Fail("timed out waiting for WaitForTask to observe pending GetVirtualDiskTask")
 			}
 
-			m.SeedVirtualDiskTask(freeboxTypes.VirtualMachineDiskTask{
-				ID:    taskID,
-				Type:  freeboxTypes.DiskTaskTypeCreate,
-				Done:  true,
-				Error: false,
-			})
 			Expect(m.EmitEvent(freeboxTypes.EventDescription{
 				Source: freeboxTypes.EventSourceVMDisk,
 				Name:   freeboxTypes.EventDiskTaskDone,
@@ -633,8 +628,117 @@ var _ = Context(`resource "freebox_virtual_disk" { ... }`, func() {
 			select {
 			case diags := <-doneCh:
 				Expect(diags).To(BeEmpty())
-			case <-time.After(5 * time.Second):
+			case <-time.After(2 * time.Second):
 				Fail("timed out waiting for WaitForTask to wake on disk_task_done event")
+			}
+
+			Expect(observer.getCalls.Load()).To(Equal(int32(1)))
+		})
+
+		It("should abort blocked delivery on stalled consumer cancel without hanging or panicking and expose committed state", func(ctx SpecContext) {
+			m := mock.New()
+			desc := freeboxTypes.EventDescription{
+				Source: freeboxTypes.EventSourceVMDisk,
+				Name:   freeboxTypes.EventDiskTaskDone,
+			}
+
+			stalledCtx, cancelStalled := context.WithCancel(ctx)
+			defer cancelStalled()
+			liveCtx, cancelLive := context.WithCancel(ctx)
+			defer cancelLive()
+
+			stalledCh, err := m.ListenEvents(stalledCtx, []freeboxTypes.EventDescription{desc})
+			Expect(err).To(BeNil())
+			liveCh, err := m.ListenEvents(liveCtx, []freeboxTypes.EventDescription{desc})
+			Expect(err).To(BeNil())
+
+			// Fill all 10 buffer slots on stalledCh while draining liveCh so only
+			// stalledCh is at capacity before the next mutation emits an event.
+			const bufferSize = 10
+			for i := 0; i < bufferSize; i++ {
+				Expect(m.EmitEvent(desc, freeboxTypes.VmDiskTask{
+					ID:   i + 1,
+					Type: freeboxTypes.DiskTaskTypeCreate,
+					Done: true,
+				})).To(Succeed())
+				select {
+				case <-liveCh:
+				case <-time.After(2 * time.Second):
+					Fail("timed out draining live subscriber")
+				}
+			}
+
+			diskPath := path.Join(root, "stalled-consumer-disk.qcow2")
+			type createResult struct {
+				taskID int64
+				err    error
+			}
+			createDone := make(chan createResult, 1)
+			go func() {
+				id, createErr := m.CreateVirtualDisk(ctx, freeboxTypes.VirtualDisksCreatePayload{
+					DiskPath: freeboxTypes.Base64Path(diskPath),
+					DiskType: freeboxTypes.QCow2Disk,
+					Size:     1024 * 1024,
+				})
+				createDone <- createResult{taskID: id, err: createErr}
+			}()
+
+			// Live subscriber must receive the 11th event immediately even though
+			// stalledCh is full and CreateVirtualDisk is blocked delivering to it.
+			var ev freeboxTypes.Event
+			select {
+			case ev = <-liveCh:
+			case <-time.After(2 * time.Second):
+				Fail("timed out receiving disk_task_done on live subscriber")
+			}
+
+			var decoded freeboxTypes.VmDiskTask
+			Expect(json.Unmarshal(ev.Notification.Result, &decoded)).To(Succeed())
+			Expect(decoded.Done).To(BeTrue())
+
+			// State reads must succeed immediately (proving delivery happens outside
+			// the client mutex and exposes the already-committed mutation).
+			diskInfo, err := m.GetVirtualDiskInfo(ctx, diskPath)
+			Expect(err).To(BeNil())
+			Expect(diskInfo.VirtualSize).To(Equal(int64(1024 * 1024)))
+
+			task, err := m.GetVirtualDiskTask(ctx, int64(decoded.ID))
+			Expect(err).To(BeNil())
+			Expect(task.Done).To(BeTrue())
+
+			// Canceling the stalled subscriber must unblock CreateVirtualDisk and
+			// close stalledCh without hanging or panicking.
+			cancelStalled()
+
+			select {
+			case res := <-createDone:
+				Expect(res.err).To(BeNil())
+				Expect(res.taskID).To(Equal(int64(decoded.ID)))
+			case <-time.After(2 * time.Second):
+				Fail("CreateVirtualDisk hung after stalled subscriber context was canceled")
+			}
+
+			for i := 0; i < bufferSize; i++ {
+				select {
+				case _, open := <-stalledCh:
+					Expect(open).To(BeTrue())
+				case <-time.After(2 * time.Second):
+					Fail("timed out draining buffered events from stalled subscriber")
+				}
+			}
+			select {
+			case _, open := <-stalledCh:
+				Expect(open).To(BeFalse())
+			case <-time.After(2 * time.Second):
+				Fail("timed out waiting for stalled subscriber channel to close")
+			}
+
+			cancelLive()
+			select {
+			case _, open := <-liveCh:
+				Expect(open).To(BeFalse())
+			case <-time.After(2 * time.Second):
+				Fail("timed out waiting for live subscriber channel to close")
 			}
 		})
 
@@ -721,4 +825,20 @@ func roundVirtualSize(size int) int {
 		return size
 	}
 	return size + 8_192 - mod
+}
+
+type diskTaskObserverClient struct {
+	*mock.Client
+	pendingObserved chan struct{}
+	once            sync.Once
+	getCalls        atomic.Int32
+}
+
+func (o *diskTaskObserverClient) GetVirtualDiskTask(ctx context.Context, identifier int64) (freeboxTypes.VirtualMachineDiskTask, error) {
+	o.getCalls.Add(1)
+	task, err := o.Client.GetVirtualDiskTask(ctx, identifier)
+	if err == nil && !task.Done {
+		o.once.Do(func() { close(o.pendingObserved) })
+	}
+	return task, err
 }

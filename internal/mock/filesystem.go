@@ -20,6 +20,12 @@ import (
 	"github.com/nikolalohinski/free-go/types"
 )
 
+const destinationConflictCode = "destination_conflict"
+
+func isSameOrDescendant(child, ancestor string) bool {
+	return child == ancestor || (ancestor != "" && strings.HasPrefix(child, ancestor+"/"))
+}
+
 type fsEntry struct {
 	isDir       bool
 	content     []byte
@@ -302,10 +308,10 @@ func (c *Client) ListFiles(ctx context.Context, dirPath string) ([]types.FileInf
 	return files, nil
 }
 
-// CreateDirectory creates a directory named name under parent. Returns
-// client.ErrDestinationConflict if the target path already exists, or
-// client.ErrPathNotFound if a non-root parent does not exist or is not a
-// directory.
+// CreateDirectory creates a directory named name under parent. Mirroring
+// free-go/client/filesystem.go, returns client.ErrDestinationConflict if the
+// target path already exists or any ancestor (including parent) is a regular
+// file, or client.ErrPathNotFound if a non-root parent does not exist.
 func (c *Client) CreateDirectory(ctx context.Context, parent, name string) (string, error) {
 	if err := c.checkError(ctx, "CreateDirectory"); err != nil {
 		return "", err
@@ -314,15 +320,18 @@ func (c *Client) CreateDirectory(ctx context.Context, parent, name string) (stri
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	targetKey := joinFSKey(parent, name)
+	if err := c.validateParentDirsLocked(targetKey); err != nil {
+		return "", client.ErrDestinationConflict
+	}
+
 	parentKey := normalizeFSKey(parent)
 	if parentKey != "" {
-		parentEntry, ok := c.fsEntries[parentKey]
-		if !ok || !parentEntry.isDir {
+		if _, ok := c.fsEntries[parentKey]; !ok {
 			return "", client.ErrPathNotFound
 		}
 	}
 
-	targetKey := joinFSKey(parent, name)
 	if _, exists := c.fsEntries[targetKey]; exists {
 		return "", client.ErrDestinationConflict
 	}
@@ -381,37 +390,146 @@ func (c *Client) RemoveFiles(ctx context.Context, paths []string) (types.FileSys
 	return cloneFSTask(task), nil
 }
 
+func destinationConflictErr(move bool, msg string) error {
+	if move {
+		return client.ErrDestinationConflict
+	}
+	return fmt.Errorf("failed to POST to fs/cp/ endpoint: %w", &client.APIError{
+		Code:    destinationConflictCode,
+		Message: msg,
+	})
+}
+
 // MoveFiles moves files or directory subtrees from sources to destination,
 // applying mode on conflicts and recording a FileSystemTask.
+//
+// Mirroring free-go/client/filesystem.go, destination-ancestor and batch
+// overlap conflicts return client.ErrDestinationConflict synchronously without
+// mutating any filesystem entries (preserving sources and destination intact).
+// Note: whether a real Freebox OS device rejects these synchronously via HTTP
+// destination_conflict or asynchronously via a failed FileSystemTask is
+// UNVERIFIED against physical hardware.
 func (c *Client) MoveFiles(ctx context.Context, sources []string, destination string, mode types.FileMoveMode) (types.FileSystemTask, error) {
 	if err := c.checkError(ctx, "MoveFiles"); err != nil {
 		return types.FileSystemTask{}, err
 	}
 
-	return c.transferFiles(sources, destination, string(mode), true), nil
+	return c.transferFiles(sources, destination, string(mode), true)
 }
 
 // CopyFiles copies files or directory subtrees from sources to destination,
 // applying mode on conflicts and recording a FileSystemTask.
+//
+// Mirroring free-go/client/filesystem.go, CopyFiles does not map
+// destination_conflict to client.ErrDestinationConflict, so destination-ancestor
+// and batch overlap conflicts surface as a wrapped *client.APIError with
+// Code == "destination_conflict" synchronously without mutating any filesystem
+// entries. Note: sync-vs-async rejection (HTTP destination_conflict vs an async
+// FileSystemTask error) is UNVERIFIED against physical hardware.
 func (c *Client) CopyFiles(ctx context.Context, sources []string, destination string, mode types.FileCopyMode) (types.FileSystemTask, error) {
 	if err := c.checkError(ctx, "CopyFiles"); err != nil {
 		return types.FileSystemTask{}, err
 	}
 
-	return c.transferFiles(sources, destination, string(mode), false), nil
+	return c.transferFiles(sources, destination, string(mode), false)
 }
 
-func (c *Client) transferFiles(sources []string, destination, mode string, move bool) types.FileSystemTask {
+func (c *Client) transferFiles(sources []string, destination, mode string, move bool) (types.FileSystemTask, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	now := time.Now().Unix()
-	c.nextFSTaskID++
 	taskType := types.FileTaskTypeCopy
 	if move {
 		taskType = types.FileTaskTypeMove
 	}
 
+	recordFailedTask := func(setErr func(*types.FileSystemTask)) types.FileSystemTask {
+		c.nextFSTaskID++
+		task := types.FileSystemTask{
+			ID:               c.nextFSTaskID,
+			Type:             taskType,
+			State:            types.FileTaskStateFailed,
+			NumberFiles:      int64(len(sources)),
+			CreatedTimestamp: now,
+			StartedTimestamp: now,
+			DoneTimestamp:    now,
+			ProgressPercent:  0,
+			Sources:          append([]string(nil), sources...),
+			Destination:      destination,
+		}
+		setErr(&task)
+		c.fsTasks[task.ID] = task
+		return cloneFSTask(task)
+	}
+
+	rawDstKey := normalizeFSKey(destination)
+
+	type plannedTransfer struct {
+		srcKey string
+		dstKey string
+	}
+	plans := make([]plannedTransfer, 0, len(sources))
+
+	// Phase 1: validate all sources, destination ancestors, and pairwise batch
+	// overlaps before mutating any state so a rejected copy or move never
+	// creates partial directories, mutates the destination, or removes sources.
+	for _, src := range sources {
+		srcKey := normalizeFSKey(src)
+		srcEntry, ok := c.fsEntries[srcKey]
+		if !ok {
+			return recordFailedTask(func(t *types.FileSystemTask) { t.Error = types.FileTaskErrorFileNotFound }), nil
+		}
+
+		dstKey := rawDstKey
+		if len(sources) > 1 {
+			_, base := splitFSKey(srcKey)
+			dstKey = joinFSKey(rawDstKey, base)
+		} else if dstEntry, exists := c.fsEntries[rawDstKey]; exists && dstEntry.isDir && !srcEntry.isDir {
+			_, base := splitFSKey(srcKey)
+			dstKey = joinFSKey(rawDstKey, base)
+		}
+
+		if err := c.validateParentDirsLocked(dstKey); err != nil {
+			return types.FileSystemTask{}, destinationConflictErr(move, "destination ancestor is not a directory")
+		}
+
+		plans = append(plans, plannedTransfer{srcKey: srcKey, dstKey: dstKey})
+	}
+
+	// Reject any pairwise overlapping batch before applying mutations:
+	// - one source equal to or inside another source's subtree
+	// - any destination equal to or inside another source's subtree (or vice versa)
+	// - two sources resolving to the same destination or nested destinations
+	for i := 0; i < len(plans); i++ {
+		for j := i + 1; j < len(plans); j++ {
+			a, b := plans[i], plans[j]
+			if isSameOrDescendant(a.srcKey, b.srcKey) || isSameOrDescendant(b.srcKey, a.srcKey) {
+				return types.FileSystemTask{}, destinationConflictErr(move, "overlapping batch sources")
+			}
+			if isSameOrDescendant(a.dstKey, b.srcKey) || isSameOrDescendant(b.dstKey, a.srcKey) ||
+				isSameOrDescendant(a.srcKey, b.dstKey) || isSameOrDescendant(b.srcKey, a.dstKey) {
+				return types.FileSystemTask{}, destinationConflictErr(move, "batch destination overlaps source subtree")
+			}
+			if isSameOrDescendant(a.dstKey, b.dstKey) || isSameOrDescendant(b.dstKey, a.dstKey) {
+				return types.FileSystemTask{}, destinationConflictErr(move, "overlapping batch destinations")
+			}
+		}
+	}
+
+	for _, plan := range plans {
+		if plan.srcKey == plan.dstKey {
+			return recordFailedTask(func(t *types.FileSystemTask) { t.Error = types.FileTaskErrorSameFile }), nil
+		}
+		if plan.srcKey == "" || plan.dstKey == "" ||
+			strings.HasPrefix(plan.dstKey, plan.srcKey+"/") ||
+			strings.HasPrefix(plan.srcKey, plan.dstKey+"/") {
+			return recordFailedTask(func(t *types.FileSystemTask) { t.Error = types.FileTaskErrorCopyIntoItself }), nil
+		}
+	}
+
+	// Phase 2: apply validated transfers.
+	c.nextFSTaskID++
 	task := types.FileSystemTask{
 		ID:               c.nextFSTaskID,
 		Type:             taskType,
@@ -424,63 +542,6 @@ func (c *Client) transferFiles(sources []string, destination, mode string, move 
 		ProgressPercent:  100,
 		Sources:          append([]string(nil), sources...),
 		Destination:      destination,
-	}
-
-	rawDstKey := normalizeFSKey(destination)
-
-	type plannedTransfer struct {
-		srcKey string
-		dstKey string
-	}
-	plans := make([]plannedTransfer, 0, len(sources))
-
-	// Validate all sources and destination ancestors before mutating state so a
-	// rejected copy or move never creates partial directories or removes sources.
-	for _, src := range sources {
-		srcKey := normalizeFSKey(src)
-		srcEntry, ok := c.fsEntries[srcKey]
-		if !ok {
-			task.State = types.FileTaskStateFailed
-			task.Error = types.FileTaskErrorFileNotFound
-			task.ProgressPercent = 0
-			c.fsTasks[task.ID] = task
-			return cloneFSTask(task)
-		}
-
-		dstKey := rawDstKey
-		if len(sources) > 1 {
-			_, base := splitFSKey(srcKey)
-			dstKey = joinFSKey(rawDstKey, base)
-		} else if dstEntry, exists := c.fsEntries[rawDstKey]; exists && dstEntry.isDir && !srcEntry.isDir {
-			_, base := splitFSKey(srcKey)
-			dstKey = joinFSKey(rawDstKey, base)
-		}
-
-		if srcKey == dstKey {
-			task.State = types.FileTaskStateFailed
-			task.Error = types.FileTaskErrorSameFile
-			task.ProgressPercent = 0
-			c.fsTasks[task.ID] = task
-			return cloneFSTask(task)
-		}
-
-		if srcKey == "" || dstKey == "" || strings.HasPrefix(dstKey, srcKey+"/") || strings.HasPrefix(srcKey, dstKey+"/") {
-			task.State = types.FileTaskStateFailed
-			task.Error = types.FileTaskErrorCopyIntoItself
-			task.ProgressPercent = 0
-			c.fsTasks[task.ID] = task
-			return cloneFSTask(task)
-		}
-
-		if err := c.validateParentDirsLocked(dstKey); err != nil {
-			task.State = types.FileTaskStateFailed
-			task.Error = types.FileTaskErrorDestIsNotDir
-			task.ProgressPercent = 0
-			c.fsTasks[task.ID] = task
-			return cloneFSTask(task)
-		}
-
-		plans = append(plans, plannedTransfer{srcKey: srcKey, dstKey: dstKey})
 	}
 
 	for _, plan := range plans {
@@ -507,11 +568,7 @@ func (c *Client) transferFiles(sources []string, destination, mode string, move 
 		}
 
 		if err := c.ensureParentDirsLocked(dstKey); err != nil {
-			task.State = types.FileTaskStateFailed
-			task.Error = types.FileTaskErrorDestIsNotDir
-			task.ProgressPercent = 0
-			c.fsTasks[task.ID] = task
-			return cloneFSTask(task)
+			return types.FileSystemTask{}, destinationConflictErr(move, "destination ancestor is not a directory")
 		}
 		c.copySubtreeLocked(plan.srcKey, dstKey)
 		if move {
@@ -522,7 +579,7 @@ func (c *Client) transferFiles(sources []string, destination, mode string, move 
 	}
 
 	c.fsTasks[task.ID] = task
-	return cloneFSTask(task)
+	return cloneFSTask(task), nil
 }
 
 func (c *Client) copySubtreeLocked(srcKey, dstKey string) {
@@ -662,7 +719,12 @@ func (c *Client) GetHashResult(ctx context.Context, identifier int64) (string, e
 }
 
 // ExtractFile extracts an archive file from payload.Src into payload.Dst and
-// records a FileSystemTask.
+// records a FileSystemTask. Mirroring free-go/client/filesystem.go, ExtractFile
+// does not map destination_conflict to client.ErrDestinationConflict, so
+// non-directory destination/ancestor conflicts surface as a wrapped
+// *client.APIError with Code == "destination_conflict" synchronously without
+// mutating state. Note: sync-vs-async rejection (HTTP destination_conflict vs
+// an async FileSystemTask error) is UNVERIFIED against physical hardware.
 func (c *Client) ExtractFile(ctx context.Context, payload types.ExtractFilePayload) (types.FileSystemTask, error) {
 	if err := c.checkError(ctx, "ExtractFile"); err != nil {
 		return types.FileSystemTask{}, err
@@ -672,6 +734,51 @@ func (c *Client) ExtractFile(ctx context.Context, payload types.ExtractFilePaylo
 	defer c.mu.Unlock()
 
 	now := time.Now().Unix()
+
+	srcKey := normalizeFSKey(string(payload.Src))
+	srcEntry, ok := c.fsEntries[srcKey]
+	if !ok || srcEntry.isDir {
+		c.nextFSTaskID++
+		task := types.FileSystemTask{
+			ID:               c.nextFSTaskID,
+			Type:             types.FileTaskTypeExtract,
+			State:            types.FileTaskStateFailed,
+			Error:            types.FileTaskErrorFileNotFound,
+			CreatedTimestamp: now,
+			StartedTimestamp: now,
+			DoneTimestamp:    now,
+			ProgressPercent:  0,
+			Sources:          []string{string(payload.Src)},
+			Destination:      string(payload.Dst),
+		}
+		c.fsTasks[task.ID] = task
+		return cloneFSTask(task), nil
+	}
+
+	dstDirKey := normalizeFSKey(string(payload.Dst))
+	if dstDirKey != "" {
+		if existing, exists := c.fsEntries[dstDirKey]; exists && !existing.isDir {
+			return types.FileSystemTask{}, fmt.Errorf("failed to POST to fs/extract/ endpoint: %w", &client.APIError{
+				Code:    destinationConflictCode,
+				Message: "destination is not a directory",
+			})
+		}
+		if err := c.validateParentDirsLocked(dstDirKey); err != nil {
+			return types.FileSystemTask{}, fmt.Errorf("failed to POST to fs/extract/ endpoint: %w", &client.APIError{
+				Code:    destinationConflictCode,
+				Message: "destination ancestor is not a directory",
+			})
+		}
+	}
+
+	_, base := splitFSKey(srcKey)
+	ext := goPath.Ext(base)
+	outName := strings.TrimSuffix(base, ext)
+	if outName == "" {
+		outName = base + ".extracted"
+	}
+	outKey := joinFSKey(dstDirKey, outName)
+
 	c.nextFSTaskID++
 	task := types.FileSystemTask{
 		ID:               c.nextFSTaskID,
@@ -686,31 +793,20 @@ func (c *Client) ExtractFile(ctx context.Context, payload types.ExtractFilePaylo
 		Destination:      string(payload.Dst),
 	}
 
-	srcKey := normalizeFSKey(string(payload.Src))
-	srcEntry, ok := c.fsEntries[srcKey]
-	if !ok || srcEntry.isDir {
+	if _, exists := c.fsEntries[outKey]; exists && !payload.Overwrite {
 		task.State = types.FileTaskStateFailed
-		task.Error = types.FileTaskErrorFileNotFound
+		task.Error = types.FileTaskErrorFileExists
 		task.ProgressPercent = 0
 		c.fsTasks[task.ID] = task
 		return cloneFSTask(task), nil
 	}
 
-	dstDirKey := normalizeFSKey(string(payload.Dst))
 	if dstDirKey != "" {
-		if existing, exists := c.fsEntries[dstDirKey]; exists && !existing.isDir {
-			task.State = types.FileTaskStateFailed
-			task.Error = types.FileTaskErrorDestIsNotDir
-			task.ProgressPercent = 0
-			c.fsTasks[task.ID] = task
-			return cloneFSTask(task), nil
-		}
 		if err := c.ensureParentDirsLocked(dstDirKey); err != nil {
-			task.State = types.FileTaskStateFailed
-			task.Error = types.FileTaskErrorDestIsNotDir
-			task.ProgressPercent = 0
-			c.fsTasks[task.ID] = task
-			return cloneFSTask(task), nil
+			return types.FileSystemTask{}, fmt.Errorf("failed to POST to fs/extract/ endpoint: %w", &client.APIError{
+				Code:    destinationConflictCode,
+				Message: "destination ancestor is not a directory",
+			})
 		}
 		if _, exists := c.fsEntries[dstDirKey]; !exists {
 			c.fsEntries[dstDirKey] = &fsEntry{
@@ -720,28 +816,11 @@ func (c *Client) ExtractFile(ctx context.Context, payload types.ExtractFilePaylo
 		}
 	}
 
-	_, base := splitFSKey(srcKey)
-	ext := goPath.Ext(base)
-	outName := strings.TrimSuffix(base, ext)
-	if outName == "" {
-		outName = base + ".extracted"
-	}
-	outKey := joinFSKey(dstDirKey, outName)
-
-	if _, exists := c.fsEntries[outKey]; exists && !payload.Overwrite {
-		task.State = types.FileTaskStateFailed
-		task.Error = types.FileTaskErrorFileExists
-		task.ProgressPercent = 0
-		c.fsTasks[task.ID] = task
-		return cloneFSTask(task), nil
-	}
-
 	if err := c.writeFileLocked(outKey, srcEntry.content, detectContentType(outName)); err != nil {
-		task.State = types.FileTaskStateFailed
-		task.Error = types.FileTaskErrorDestIsNotDir
-		task.ProgressPercent = 0
-		c.fsTasks[task.ID] = task
-		return cloneFSTask(task), nil
+		return types.FileSystemTask{}, fmt.Errorf("failed to POST to fs/extract/ endpoint: %w", &client.APIError{
+			Code:    destinationConflictCode,
+			Message: "destination ancestor is not a directory",
+		})
 	}
 	if payload.DeleteArchive {
 		c.removePathLocked(srcKey)

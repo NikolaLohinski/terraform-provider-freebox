@@ -228,24 +228,31 @@ func (c *Client) KillVirtualMachine(ctx context.Context, identifier int64) error
 }
 
 func (c *Client) setVMStatus(identifier int64, status string) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	deliveries, err := func() ([]eventDelivery, error) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
 
-	vm, ok := c.vms[identifier]
-	if !ok {
-		return client.ErrVirtualMachineNotFound
+		vm, ok := c.vms[identifier]
+		if !ok {
+			return nil, client.ErrVirtualMachineNotFound
+		}
+
+		vm.Status = status
+		c.vms[identifier] = vm
+
+		d := c.prepareEventDeliveriesLocked(types.EventDescription{
+			Source: types.EventSourceVM,
+			Name:   types.EventStateChanged,
+		}, types.VmStateChange{
+			ID:     int(identifier),
+			Status: status,
+		})
+		return d, nil
+	}()
+	if err != nil {
+		return err
 	}
 
-	vm.Status = status
-	c.vms[identifier] = vm
-
-	c.emitEventLocked(types.EventDescription{
-		Source: types.EventSourceVM,
-		Name:   types.EventStateChanged,
-	}, types.VmStateChange{
-		ID:     int(identifier),
-		Status: status,
-	})
-
+	deliverEvents(deliveries)
 	return nil
 }

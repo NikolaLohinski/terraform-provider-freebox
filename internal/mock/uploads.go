@@ -47,6 +47,17 @@ func (w *uploadWriter) Write(p []byte) (int, error) {
 		return 0, fmt.Errorf("upload task %d is %s", w.taskID, entry.task.Status)
 	}
 
+	// Mirror free-go/client/file_upload.go: ChunkWriter.Write computes
+	// written := responseData.TotalLen - w.written and returns io.ErrShortWrite
+	// when written != len(data), without advancing w.written past what the
+	// server accepted; Close() then takes the default branch
+	// (w.written != w.expected) and sends upload_cancel so nothing is published.
+	//
+	// Real-client caveat (documented only, NOT emulated here): in real free-go,
+	// if a caller ignores the io.ErrShortWrite and w.written has already
+	// reached w.expected, Close() takes the finalize branch and would publish a
+	// truncated file. The mock fails the task and never publishes after an
+	// oversized write.
 	if entry.task.Uploaded+int64(len(p)) > entry.task.Size {
 		entry.task.Status = types.UploadTaskStatusFailed
 		entry.task.LastUpdate = types.Timestamp{Time: time.Now().UTC()}
@@ -95,8 +106,10 @@ func (w *uploadWriter) Close() error {
 }
 
 // FileUploadStart initiates an in-memory file upload and returns a writer and
-// upload task ID. When input.Force is FileUploadStartActionForceMissing and the
-// destination already exists, client.ErrDestinationConflict is returned.
+// upload task ID. Mirroring free-go/client/file_upload.go (WebSocket
+// start-confirmation handling via FileUploadStartResponse.GetError), conflicts
+// surface as a wrapped *types.WebSocketResponseError rather than HTTP
+// *client.APIError or client.ErrDestinationConflict.
 func (c *Client) FileUploadStart(ctx context.Context, input types.FileUploadStartActionInput) (io.WriteCloser, int64, error) {
 	if err := c.checkError(ctx, "FileUploadStart"); err != nil {
 		return nil, 0, err
@@ -111,11 +124,17 @@ func (c *Client) FileUploadStart(ctx context.Context, input types.FileUploadStar
 
 	targetKey := joinFSKey(string(input.Dirname), input.Filename)
 	if err := c.validateParentDirsLocked(targetKey); err != nil {
-		return nil, 0, err
+		return nil, 0, fmt.Errorf("start confirmation: %w", &types.WebSocketResponseError{
+			ErrorCode: destinationConflictCode,
+			Message:   "destination ancestor is not a directory",
+		})
 	}
 	if input.Force == types.FileUploadStartActionForceMissing {
 		if _, exists := c.fsEntries[targetKey]; exists {
-			return nil, 0, client.ErrDestinationConflict
+			return nil, 0, fmt.Errorf("start confirmation: %w", &types.WebSocketResponseError{
+				ErrorCode: destinationConflictCode,
+				Message:   "file or folder already exists",
+			})
 		}
 	}
 

@@ -4,6 +4,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nikolalohinski/free-go/client"
 	"github.com/nikolalohinski/free-go/types"
 )
 
@@ -56,40 +57,59 @@ func (c *Client) SeedLanInterface(name string, hosts ...types.LanInterfaceHost) 
 }
 
 // SeedDirectory creates a directory and any missing parent directories in the
-// in-memory filesystem.
-func (c *Client) SeedDirectory(dirPath string) {
+// in-memory filesystem, returning an error if any ancestor or target entry
+// conflicts with a regular file.
+func (c *Client) SeedDirectory(dirPath string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	key := normalizeFSKey(dirPath)
-	_ = c.ensureParentDirsLocked(key)
+	if err := c.validateParentDirsLocked(key); err != nil {
+		return err
+	}
+	if existing, exists := c.fsEntries[key]; exists && !existing.isDir {
+		return client.ErrDestinationConflict
+	}
+	if err := c.ensureParentDirsLocked(key); err != nil {
+		return err
+	}
 	c.fsEntries[key] = &fsEntry{
 		isDir:   true,
 		modTime: uint64(time.Now().Unix()),
 	}
+	return nil
 }
 
 // SeedFile creates or overwrites a file (and any missing parent directories) in
-// the in-memory filesystem.
-func (c *Client) SeedFile(filePath string, content []byte, contentType string) {
+// the in-memory filesystem, returning an error if any parent ancestor is a
+// regular file.
+func (c *Client) SeedFile(filePath string, content []byte, contentType string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	key := normalizeFSKey(filePath)
-	_ = c.writeFileLocked(key, content, contentType)
+	return c.writeFileLocked(key, content, contentType)
 }
 
 // SeedVirtualDisk registers a virtual disk entry and ensures a backing file
-// exists at diskPath in the in-memory filesystem.
-func (c *Client) SeedVirtualDisk(diskPath string, info types.VirtualDiskInfo) {
+// exists at diskPath in the in-memory filesystem, returning an error if any
+// parent ancestor is a regular file or if diskPath is an existing directory.
+func (c *Client) SeedVirtualDisk(diskPath string, info types.VirtualDiskInfo) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	key := normalizeFSKey(diskPath)
-	if _, exists := c.fsEntries[key]; !exists {
-		_ = c.writeFileLocked(key, []byte("mock-virtual-disk"), "application/octet-stream")
+	if existing, exists := c.fsEntries[key]; exists {
+		if existing.isDir {
+			return client.ErrDestinationConflict
+		}
+	} else {
+		if err := c.writeFileLocked(key, []byte("mock-virtual-disk"), "application/octet-stream"); err != nil {
+			return err
+		}
 	}
 	c.virtualDisks[key] = info
+	return nil
 }
 
 // SeedVirtualDiskTask inserts or replaces a VirtualMachineDiskTask fixture and

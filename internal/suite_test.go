@@ -65,11 +65,11 @@ var _ = BeforeSuite(func(ctx SpecContext) {
 
 	// Seed the pre-existing virtual disk fixture along with its precomputed SHA-256 digest.
 	existingDiskSHA256 := strings.TrimPrefix(existingDisk.digest, "sha256:")
-	mockClient.SeedVirtualDisk(existingDisk.filepath, freeboxTypes.VirtualDiskInfo{
+	Expect(mockClient.SeedVirtualDisk(existingDisk.filepath, freeboxTypes.VirtualDiskInfo{
 		Type:        freeboxTypes.QCow2Disk,
 		ActualSize:  72220672,
 		VirtualSize: 72800256,
-	})
+	})).To(Succeed())
 	mockClient.SeedFileHashes(existingDisk.filepath, map[freeboxTypes.HashType]string{
 		freeboxTypes.HashTypeSHA256: existingDiskSHA256,
 	})
