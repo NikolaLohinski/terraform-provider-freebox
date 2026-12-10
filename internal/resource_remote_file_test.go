@@ -1,6 +1,7 @@
 package internal_test
 
 import (
+	"io"
 	"path"
 	"regexp"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"github.com/nikolalohinski/free-go/client"
 	"github.com/nikolalohinski/free-go/types"
 	freeboxTypes "github.com/nikolalohinski/free-go/types"
+	"github.com/nikolalohinski/terraform-provider-freebox/internal/mock"
 
 	"github.com/google/uuid"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -1015,6 +1017,53 @@ var _ = Context(`resource "freebox_remote_file" { ... }`, func() {
 					},
 				})
 			})
+		})
+	})
+	Context("filesystem transfer destination ancestor validation", func() {
+		It("should reject copy and move under a regular file ancestor without removing the source", func(ctx SpecContext) {
+			m := mock.New()
+			srcPath := path.Join(root, "source")
+			plainFilePath := path.Join(root, "plain-file")
+			srcBytes := []byte("important-source-bytes")
+
+			m.SeedFile(srcPath, srcBytes, "text/plain")
+			m.SeedFile(plainFilePath, []byte("regular-file"), "text/plain")
+
+			childDst := path.Join(plainFilePath, "child")
+			copyTask, err := m.CopyFiles(ctx, []string{srcPath}, childDst, freeboxTypes.FileCopyModeOverwrite)
+			Expect(err).To(BeNil())
+			Expect(copyTask.State).To(Equal(freeboxTypes.FileTaskStateFailed))
+			Expect(copyTask.Error).To(Equal(freeboxTypes.FileTaskErrorDestIsNotDir))
+
+			_, err = m.GetFileInfo(ctx, childDst)
+			Expect(err).To(MatchError(client.ErrPathNotFound))
+
+			moveTask, err := m.MoveFiles(ctx, []string{srcPath}, childDst, freeboxTypes.FileMoveModeOverwrite)
+			Expect(err).To(BeNil())
+			Expect(moveTask.State).To(Equal(freeboxTypes.FileTaskStateFailed))
+			Expect(moveTask.Error).To(Equal(freeboxTypes.FileTaskErrorDestIsNotDir))
+
+			nestedDst := path.Join(plainFilePath, "nested", "child")
+			nestedMoveTask, err := m.MoveFiles(ctx, []string{srcPath}, nestedDst, freeboxTypes.FileMoveModeOverwrite)
+			Expect(err).To(BeNil())
+			Expect(nestedMoveTask.State).To(Equal(freeboxTypes.FileTaskStateFailed))
+			Expect(nestedMoveTask.Error).To(Equal(freeboxTypes.FileTaskErrorDestIsNotDir))
+
+			_, err = m.GetFileInfo(ctx, path.Join(plainFilePath, "nested"))
+			Expect(err).To(MatchError(client.ErrPathNotFound))
+			_, err = m.GetFileInfo(ctx, childDst)
+			Expect(err).To(MatchError(client.ErrPathNotFound))
+
+			plainInfo, err := m.GetFileInfo(ctx, plainFilePath)
+			Expect(err).To(BeNil())
+			Expect(plainInfo.Type).To(BeEquivalentTo(types.FileTypeFile))
+
+			// Source must survive every rejected move untouched.
+			srcFile, err := m.GetFile(ctx, srcPath)
+			Expect(err).To(BeNil())
+			gotBytes, err := io.ReadAll(srcFile.Content)
+			Expect(err).To(BeNil())
+			Expect(gotBytes).To(Equal(srcBytes))
 		})
 	})
 })

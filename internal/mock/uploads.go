@@ -3,6 +3,7 @@ package mock
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -24,7 +25,6 @@ type uploadWriter struct {
 	filename  string
 	buf       bytes.Buffer
 	closed    bool
-	published bool
 }
 
 func (w *uploadWriter) Write(p []byte) (int, error) {
@@ -40,19 +40,22 @@ func (w *uploadWriter) Write(p []byte) (int, error) {
 		return 0, client.ErrTaskNotFound
 	}
 
+	if entry.task.Status == types.UploadTaskStatusCancelled {
+		return 0, errors.New("upload cancelled")
+	}
 	if entry.task.Status != types.UploadTaskStatusInProgress {
 		return 0, fmt.Errorf("upload task %d is %s", w.taskID, entry.task.Status)
+	}
+
+	if entry.task.Uploaded+int64(len(p)) > entry.task.Size {
+		entry.task.Status = types.UploadTaskStatusFailed
+		entry.task.LastUpdate = types.Timestamp{Time: time.Now().UTC()}
+		return 0, fmt.Errorf("upload task %d exceeds declared size %d: %w", w.taskID, entry.task.Size, io.ErrShortWrite)
 	}
 
 	n, err := w.buf.Write(p)
 	entry.task.Uploaded += int64(n)
 	entry.task.LastUpdate = types.Timestamp{Time: time.Now().UTC()}
-
-	if entry.task.Size > 0 && entry.task.Uploaded >= entry.task.Size && !w.published {
-		entry.task.Status = types.UploadTaskStatusDone
-		w.published = true
-		w.c.writeFileLocked(w.targetKey, w.buf.Bytes(), detectContentType(w.filename))
-	}
 
 	return n, err
 }
@@ -77,16 +80,17 @@ func (w *uploadWriter) Close() error {
 
 	entry.task.LastUpdate = types.Timestamp{Time: time.Now().UTC()}
 
-	if entry.task.Size > 0 && entry.task.Uploaded < entry.task.Size {
+	if entry.task.Uploaded != entry.task.Size {
 		entry.task.Status = types.UploadTaskStatusCancelled
 		return nil
 	}
 
-	entry.task.Status = types.UploadTaskStatusDone
-	if !w.published {
-		w.published = true
-		w.c.writeFileLocked(w.targetKey, w.buf.Bytes(), detectContentType(w.filename))
+	if err := w.c.writeFileLocked(w.targetKey, w.buf.Bytes(), detectContentType(w.filename)); err != nil {
+		entry.task.Status = types.UploadTaskStatusFailed
+		return err
 	}
+
+	entry.task.Status = types.UploadTaskStatusDone
 	return nil
 }
 
@@ -101,7 +105,14 @@ func (c *Client) FileUploadStart(ctx context.Context, input types.FileUploadStar
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if input.Size < 0 {
+		return nil, 0, fmt.Errorf("invalid upload size %d", input.Size)
+	}
+
 	targetKey := joinFSKey(string(input.Dirname), input.Filename)
+	if err := c.validateParentDirsLocked(targetKey); err != nil {
+		return nil, 0, err
+	}
 	if input.Force == types.FileUploadStartActionForceMissing {
 		if _, exists := c.fsEntries[targetKey]; exists {
 			return nil, 0, client.ErrDestinationConflict

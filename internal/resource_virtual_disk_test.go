@@ -2,19 +2,23 @@ package internal_test
 
 import (
 	"context"
+	"encoding/json"
 	"path"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nikolalohinski/free-go/client"
 	freeboxTypes "github.com/nikolalohinski/free-go/types"
 	"github.com/nikolalohinski/terraform-provider-freebox/internal"
+	"github.com/nikolalohinski/terraform-provider-freebox/internal/mock"
 	"github.com/nikolalohinski/terraform-provider-freebox/internal/models"
 
 	"github.com/google/uuid"
 	"github.com/hashicorp/terraform-plugin-framework-timetypes/timetypes"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
@@ -568,6 +572,123 @@ var _ = Context(`resource "freebox_virtual_disk" { ... }`, func() {
 					},
 				})
 			})
+		})
+	})
+
+	Context("virtual disk task events", func() {
+		It("should wake WaitForTask when a pending disk task completes via channel event", func(ctx SpecContext) {
+			m := mock.New()
+			const taskID int64 = 42
+			m.SeedVirtualDiskTask(freeboxTypes.VirtualMachineDiskTask{
+				ID:    taskID,
+				Type:  freeboxTypes.DiskTaskTypeCreate,
+				Done:  false,
+				Error: false,
+			})
+
+			taskPolled := make(chan struct{})
+			var once sync.Once
+			m.SetErrorHook(func(_ context.Context, method string) error {
+				if method == "GetVirtualDiskTask" {
+					once.Do(func() { close(taskPolled) })
+				}
+				return nil
+			})
+
+			waitCtx, cancelWait := context.WithCancel(ctx)
+			defer cancelWait()
+
+			interval := time.Second
+			timeout := 5 * time.Second
+			doneCh := make(chan diag.Diagnostics, 1)
+			go func() {
+				doneCh <- internal.WaitForTask(waitCtx, m, models.TaskTypeVirtualDisk, taskID, &models.Polling{
+					Interval: timetypes.NewGoDurationPointerValue(&interval),
+					Timeout:  timetypes.NewGoDurationPointerValue(&timeout),
+				})
+			}()
+
+			// Wait deterministically until ListenEvents has subscribed and GetVirtualDiskTask has been called.
+			select {
+			case <-taskPolled:
+			case <-time.After(5 * time.Second):
+				Fail("timed out waiting for WaitForTask to poll GetVirtualDiskTask")
+			}
+
+			m.SeedVirtualDiskTask(freeboxTypes.VirtualMachineDiskTask{
+				ID:    taskID,
+				Type:  freeboxTypes.DiskTaskTypeCreate,
+				Done:  true,
+				Error: false,
+			})
+			Expect(m.EmitEvent(freeboxTypes.EventDescription{
+				Source: freeboxTypes.EventSourceVMDisk,
+				Name:   freeboxTypes.EventDiskTaskDone,
+			}, freeboxTypes.VmDiskTask{
+				ID:   int(taskID),
+				Type: freeboxTypes.DiskTaskTypeCreate,
+				Done: true,
+			})).To(Succeed())
+
+			select {
+			case diags := <-doneCh:
+				Expect(diags).To(BeEmpty())
+			case <-time.After(5 * time.Second):
+				Fail("timed out waiting for WaitForTask to wake on disk_task_done event")
+			}
+		})
+
+		It("should isolate event payloads across concurrent subscribers", func(ctx SpecContext) {
+			m := mock.New()
+			desc := freeboxTypes.EventDescription{
+				Source: freeboxTypes.EventSourceVMDisk,
+				Name:   freeboxTypes.EventDiskTaskDone,
+			}
+
+			subCtx, cancelSub := context.WithCancel(ctx)
+			defer cancelSub()
+
+			ch1, err := m.ListenEvents(subCtx, []freeboxTypes.EventDescription{desc})
+			Expect(err).To(BeNil())
+			ch2, err := m.ListenEvents(subCtx, []freeboxTypes.EventDescription{desc})
+			Expect(err).To(BeNil())
+
+			payload := freeboxTypes.VmDiskTask{
+				ID:   7,
+				Type: freeboxTypes.DiskTaskTypeCreate,
+				Done: true,
+			}
+			Expect(m.EmitEvent(desc, payload)).To(Succeed())
+
+			var ev1, ev2 freeboxTypes.Event
+			select {
+			case ev1 = <-ch1:
+			case <-time.After(5 * time.Second):
+				Fail("timed out receiving event on subscriber 1")
+			}
+			select {
+			case ev2 = <-ch2:
+			case <-time.After(5 * time.Second):
+				Fail("timed out receiving event on subscriber 2")
+			}
+
+			// Mutating subscriber 1's payload buffer must not affect subscriber 2's copy.
+			Expect(ev1.Notification.Result).ToNot(BeEmpty())
+			ev1.Notification.Result[0] = 'X'
+
+			var decoded freeboxTypes.VmDiskTask
+			Expect(json.Unmarshal(ev2.Notification.Result, &decoded)).To(Succeed())
+			Expect(decoded).To(Equal(payload))
+
+			cancelSub()
+			for _, ch := range []chan freeboxTypes.Event{ch1, ch2} {
+				select {
+				case _, open := <-ch:
+					Expect(open).To(BeFalse())
+				case <-time.After(5 * time.Second):
+					Fail("timed out waiting for subscriber channel to close on context cancel")
+				}
+			}
 		})
 	})
 })

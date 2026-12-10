@@ -191,7 +191,9 @@ func (c *Client) AddDownloadTask(ctx context.Context, request types.DownloadRequ
 		}
 
 		fileKey := joinFSKey(downloadDir, filename)
-		c.writeFileLocked(fileKey, content, detectContentType(filename))
+		if err := c.writeFileLocked(fileKey, content, detectContentType(filename)); err != nil {
+			return 0, err
+		}
 		if len(urlHashes) > 0 {
 			c.fsEntries[fileKey].hashes = cloneHashes(urlHashes)
 		}

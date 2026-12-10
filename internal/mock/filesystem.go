@@ -104,10 +104,35 @@ func detectContentType(name string) string {
 	return "application/octet-stream"
 }
 
-func (c *Client) ensureParentDirsLocked(key string) {
+func (c *Client) validateParentDirsLocked(key string) error {
 	parentKey, _ := splitFSKey(key)
 	if parentKey == "" {
-		return
+		return nil
+	}
+
+	parts := strings.Split(parentKey, "/")
+	curr := ""
+	for _, part := range parts {
+		if curr == "" {
+			curr = part
+		} else {
+			curr += "/" + part
+		}
+		if entry, ok := c.fsEntries[curr]; ok && !entry.isDir {
+			return client.ErrDestinationConflict
+		}
+	}
+	return nil
+}
+
+func (c *Client) ensureParentDirsLocked(key string) error {
+	if err := c.validateParentDirsLocked(key); err != nil {
+		return err
+	}
+
+	parentKey, _ := splitFSKey(key)
+	if parentKey == "" {
+		return nil
 	}
 
 	now := uint64(time.Now().Unix())
@@ -126,10 +151,13 @@ func (c *Client) ensureParentDirsLocked(key string) {
 			}
 		}
 	}
+	return nil
 }
 
-func (c *Client) writeFileLocked(key string, content []byte, contentType string) {
-	c.ensureParentDirsLocked(key)
+func (c *Client) writeFileLocked(key string, content []byte, contentType string) error {
+	if err := c.ensureParentDirsLocked(key); err != nil {
+		return err
+	}
 	buf := make([]byte, len(content))
 	copy(buf, content)
 	if contentType == "" {
@@ -143,6 +171,7 @@ func (c *Client) writeFileLocked(key string, content []byte, contentType string)
 		contentType: contentType,
 		modTime:     uint64(time.Now().Unix()),
 	}
+	return nil
 }
 
 func (c *Client) removePathLocked(key string) {
@@ -399,6 +428,14 @@ func (c *Client) transferFiles(sources []string, destination, mode string, move 
 
 	rawDstKey := normalizeFSKey(destination)
 
+	type plannedTransfer struct {
+		srcKey string
+		dstKey string
+	}
+	plans := make([]plannedTransfer, 0, len(sources))
+
+	// Validate all sources and destination ancestors before mutating state so a
+	// rejected copy or move never creates partial directories or removes sources.
 	for _, src := range sources {
 		srcKey := normalizeFSKey(src)
 		srcEntry, ok := c.fsEntries[srcKey]
@@ -435,6 +472,21 @@ func (c *Client) transferFiles(sources []string, destination, mode string, move 
 			return cloneFSTask(task)
 		}
 
+		if err := c.validateParentDirsLocked(dstKey); err != nil {
+			task.State = types.FileTaskStateFailed
+			task.Error = types.FileTaskErrorDestIsNotDir
+			task.ProgressPercent = 0
+			c.fsTasks[task.ID] = task
+			return cloneFSTask(task)
+		}
+
+		plans = append(plans, plannedTransfer{srcKey: srcKey, dstKey: dstKey})
+	}
+
+	for _, plan := range plans {
+		srcEntry := c.fsEntries[plan.srcKey]
+		dstKey := plan.dstKey
+
 		if existing, exists := c.fsEntries[dstKey]; exists {
 			switch mode {
 			case string(types.FileCopyModeSkip):
@@ -454,10 +506,16 @@ func (c *Client) transferFiles(sources []string, destination, mode string, move 
 			}
 		}
 
-		c.ensureParentDirsLocked(dstKey)
-		c.copySubtreeLocked(srcKey, dstKey)
+		if err := c.ensureParentDirsLocked(dstKey); err != nil {
+			task.State = types.FileTaskStateFailed
+			task.Error = types.FileTaskErrorDestIsNotDir
+			task.ProgressPercent = 0
+			c.fsTasks[task.ID] = task
+			return cloneFSTask(task)
+		}
+		c.copySubtreeLocked(plan.srcKey, dstKey)
 		if move {
-			c.removePathLocked(srcKey)
+			c.removePathLocked(plan.srcKey)
 		}
 
 		task.NumberFilesDone++
@@ -647,7 +705,13 @@ func (c *Client) ExtractFile(ctx context.Context, payload types.ExtractFilePaylo
 			c.fsTasks[task.ID] = task
 			return cloneFSTask(task), nil
 		}
-		c.ensureParentDirsLocked(dstDirKey)
+		if err := c.ensureParentDirsLocked(dstDirKey); err != nil {
+			task.State = types.FileTaskStateFailed
+			task.Error = types.FileTaskErrorDestIsNotDir
+			task.ProgressPercent = 0
+			c.fsTasks[task.ID] = task
+			return cloneFSTask(task), nil
+		}
 		if _, exists := c.fsEntries[dstDirKey]; !exists {
 			c.fsEntries[dstDirKey] = &fsEntry{
 				isDir:   true,
@@ -672,7 +736,13 @@ func (c *Client) ExtractFile(ctx context.Context, payload types.ExtractFilePaylo
 		return cloneFSTask(task), nil
 	}
 
-	c.writeFileLocked(outKey, srcEntry.content, detectContentType(outName))
+	if err := c.writeFileLocked(outKey, srcEntry.content, detectContentType(outName)); err != nil {
+		task.State = types.FileTaskStateFailed
+		task.Error = types.FileTaskErrorDestIsNotDir
+		task.ProgressPercent = 0
+		c.fsTasks[task.ID] = task
+		return cloneFSTask(task), nil
+	}
 	if payload.DeleteArchive {
 		c.removePathLocked(srcKey)
 	}

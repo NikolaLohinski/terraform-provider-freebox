@@ -102,7 +102,9 @@ func (c *Client) CreateVirtualDisk(ctx context.Context, payload types.VirtualDis
 		actualSize = 196_608 // Minimal qcow2 header allocation.
 	}
 
-	c.writeFileLocked(key, []byte("mock-virtual-disk"), "application/octet-stream")
+	if err := c.writeFileLocked(key, []byte("mock-virtual-disk"), "application/octet-stream"); err != nil {
+		return 0, err
+	}
 	c.virtualDisks[key] = types.VirtualDiskInfo{
 		Type:        diskType,
 		ActualSize:  actualSize,

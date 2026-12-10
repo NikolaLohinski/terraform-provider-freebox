@@ -62,7 +62,7 @@ func (c *Client) SeedDirectory(dirPath string) {
 	defer c.mu.Unlock()
 
 	key := normalizeFSKey(dirPath)
-	c.ensureParentDirsLocked(key)
+	_ = c.ensureParentDirsLocked(key)
 	c.fsEntries[key] = &fsEntry{
 		isDir:   true,
 		modTime: uint64(time.Now().Unix()),
@@ -76,7 +76,7 @@ func (c *Client) SeedFile(filePath string, content []byte, contentType string) {
 	defer c.mu.Unlock()
 
 	key := normalizeFSKey(filePath)
-	c.writeFileLocked(key, content, contentType)
+	_ = c.writeFileLocked(key, content, contentType)
 }
 
 // SeedVirtualDisk registers a virtual disk entry and ensures a backing file
@@ -87,9 +87,21 @@ func (c *Client) SeedVirtualDisk(diskPath string, info types.VirtualDiskInfo) {
 
 	key := normalizeFSKey(diskPath)
 	if _, exists := c.fsEntries[key]; !exists {
-		c.writeFileLocked(key, []byte("mock-virtual-disk"), "application/octet-stream")
+		_ = c.writeFileLocked(key, []byte("mock-virtual-disk"), "application/octet-stream")
 	}
 	c.virtualDisks[key] = info
+}
+
+// SeedVirtualDiskTask inserts or replaces a VirtualMachineDiskTask fixture and
+// advances the internal disk task ID counter past task.ID.
+func (c *Client) SeedVirtualDiskTask(task types.VirtualMachineDiskTask) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if task.ID > c.nextDiskTaskID {
+		c.nextDiskTaskID = task.ID
+	}
+	c.virtualDiskTasks[task.ID] = task
 }
 
 func cloneHashes(hashes map[types.HashType]string) map[types.HashType]string {
