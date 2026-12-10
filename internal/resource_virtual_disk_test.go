@@ -3,6 +3,7 @@ package internal_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"path"
 	"regexp"
 	"strconv"
@@ -724,27 +725,77 @@ var _ = Context(`resource "freebox_virtual_disk" { ... }`, func() {
 			Expect(err).To(BeNil())
 			Expect(task.Done).To(BeTrue())
 
-			// Canceling the stalled subscriber must abort its blocked delivery and
-			// close stalledCh cleanly without hanging or panicking, preserving FIFO
-			// order of the 10 buffered events.
-			cancelStalled()
-
-			for i := 0; i < bufferSize; i++ {
+			// Enqueue additional backlog events behind the single in-flight mutation
+			// event while stalledCh is still full so we can prove cancel genuinely
+			// stops delivery rather than draining the remaining FIFO queue.
+			const backlogCount = 5
+			const backlogIDBase = 100
+			for i := 0; i < backlogCount; i++ {
+				Expect(m.EmitEvent(desc, freeboxTypes.VmDiskTask{
+					ID:   backlogIDBase + i,
+					Type: freeboxTypes.DiskTaskTypeCreate,
+					Done: true,
+				})).To(Succeed())
 				select {
-				case buffered, open := <-stalledCh:
-					Expect(open).To(BeTrue())
-					var item freeboxTypes.VmDiskTask
-					Expect(json.Unmarshal(buffered.Notification.Result, &item)).To(Succeed())
-					Expect(item.ID).To(Equal(i + 1))
+				case <-liveCh:
 				case <-time.After(2 * time.Second):
-					Fail("timed out draining buffered events from stalled subscriber")
+					Fail("timed out draining backlog event on live subscriber")
 				}
 			}
+
+			// Canceling the stalled subscriber must abort delivery and close stalledCh
+			// cleanly without hanging or panicking. Because draining opens a slot
+			// concurrently with ctx cancellation, Go's select may deliver at most one
+			// in-flight event (res.taskID) before runSubscriber sees ctx.Err() != nil
+			// and exits; none of the queued backlog events (backlogIDBase..) may be
+			// delivered.
+			cancelStalled()
+
+			var drainedIDs []int
+			closed := false
+			for !closed {
+				Expect(len(drainedIDs)).To(BeNumerically("<=", bufferSize+1),
+					"stalled subscriber delivered beyond the 10 buffered items plus at most 1 in-flight event")
+				select {
+				case buffered, open := <-stalledCh:
+					if !open {
+						closed = true
+						continue
+					}
+					var item freeboxTypes.VmDiskTask
+					Expect(json.Unmarshal(buffered.Notification.Result, &item)).To(Succeed())
+					drainedIDs = append(drainedIDs, item.ID)
+				case <-time.After(2 * time.Second):
+					Fail("timed out waiting for stalled subscriber channel to drain and close")
+				}
+			}
+
+			Expect(len(drainedIDs)).To(BeNumerically(">=", bufferSize))
+			Expect(len(drainedIDs)).To(BeNumerically("<=", bufferSize+1))
+			for i := 0; i < bufferSize; i++ {
+				Expect(drainedIDs[i]).To(Equal(i + 1))
+			}
+			if len(drainedIDs) == bufferSize+1 {
+				Expect(drainedIDs[bufferSize]).To(Equal(int(res.taskID)))
+			}
+
+			// Emitting after cancel must neither panic nor deliver to the closed
+			// stalledCh (while liveCh still receives normally).
+			Expect(m.EmitEvent(desc, freeboxTypes.VmDiskTask{
+				ID:   999,
+				Type: freeboxTypes.DiskTaskTypeCreate,
+				Done: true,
+			})).To(Succeed())
 			select {
 			case _, open := <-stalledCh:
 				Expect(open).To(BeFalse())
 			case <-time.After(2 * time.Second):
-				Fail("timed out waiting for stalled subscriber channel to close")
+				Fail("stalledCh did not remain closed after post-cancel emit")
+			}
+			select {
+			case <-liveCh:
+			case <-time.After(2 * time.Second):
+				Fail("timed out receiving post-cancel emit on live subscriber")
 			}
 
 			cancelLive()
@@ -753,6 +804,58 @@ var _ = Context(`resource "freebox_virtual_disk" { ... }`, func() {
 				Expect(open).To(BeFalse())
 			case <-time.After(2 * time.Second):
 				Fail("timed out waiting for live subscriber channel to close")
+			}
+		})
+
+		It("should fail loudly when a non-draining subscriber exceeds the FIFO queue cap without blocking mutations", func(ctx SpecContext) {
+			m := mock.New()
+			desc := freeboxTypes.EventDescription{
+				Source: freeboxTypes.EventSourceVMDisk,
+				Name:   freeboxTypes.EventDiskTaskDone,
+			}
+
+			stalledCtx, cancelStalled := context.WithCancel(ctx)
+			defer cancelStalled()
+
+			stalledCh, err := m.ListenEvents(stalledCtx, []freeboxTypes.EventDescription{desc})
+			Expect(err).To(BeNil())
+
+			// Fill the 10-slot channel buffer first so subsequent emits accumulate in
+			// the subscriber's internal FIFO queue.
+			const bufferSize = 10
+			for i := 0; i < bufferSize; i++ {
+				Expect(m.EmitEvent(desc, freeboxTypes.VmDiskTask{ID: i + 1, Done: true})).To(Succeed())
+			}
+			Eventually(func() int { return len(stalledCh) }, 2*time.Second, time.Millisecond).Should(Equal(bufferSize))
+
+			// Exceeding MaxSubscriberQueueSize must panic with an actionable message
+			// rather than growing silently or blocking the caller. Allow +2 events to
+			// account for the single in-flight event held by runSubscriber.
+			Expect(func() {
+				for i := 0; i < mock.MaxSubscriberQueueSize+2; i++ {
+					_ = m.EmitEvent(desc, freeboxTypes.VmDiskTask{ID: bufferSize + i + 1, Done: true})
+				}
+			}).To(PanicWith(ContainSubstring(fmt.Sprintf(
+				"pending FIFO queue exceeded cap of %d events (channel buffer=%d); drain the ListenEvents channel or cancel its context",
+				mock.MaxSubscriberQueueSize, bufferSize,
+			))))
+
+			// Deferred unlocks must leave the client usable and teardown clean even
+			// after recovering the overflow panic.
+			_, err = m.GetVirtualDiskInfo(ctx, path.Join(root, "nonexistent.qcow2"))
+			Expect(err).To(MatchError(client.ErrPathNotFound))
+
+			cancelStalled()
+			closed := false
+			for !closed {
+				select {
+				case _, open := <-stalledCh:
+					if !open {
+						closed = true
+					}
+				case <-time.After(2 * time.Second):
+					Fail("timed out waiting for stalled channel to close after queue overflow panic")
+				}
 			}
 		})
 

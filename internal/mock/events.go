@@ -9,10 +9,54 @@ import (
 	"github.com/nikolalohinski/free-go/types"
 )
 
-// eventChannelBufferSize matches free-go/client/events.go: make(chan types.Event, 10).
-const eventChannelBufferSize = 10
+// Mock WebSocket event delivery contract:
+//
+//   - Per-subscriber delivery goroutine (non-blocking mutations): ListenEvents
+//     spawns one dedicated goroutine (runSubscriber) per active subscriber,
+//     backed by a per-subscriber FIFO queue. API mutations (CreateVirtualDisk,
+//     ResizeVirtualDisk, VM power transitions, EmitEvent/EmitRawEvent) commit
+//     state under c.mu, enqueue a per-subscriber deep copy (cloneEvent) into
+//     each matching subscriber's FIFO queue, release c.mu, and return
+//     immediately without ever waiting for consumers to drain.
+//   - Per-subscriber FIFO ordering: Enqueuing executes under c.mu immediately
+//     after the state mutation is committed, preserving exact commit order per
+//     subscriber and ensuring any state read triggered by an event (which
+//     acquires c.mu.RLock) observes already-committed state.
+//   - 10-slot channel with blocking send: Each subscriber receives a channel of
+//     capacity 10 (eventChannelBufferSize, matching free-go/client/events.go),
+//     and runSubscriber performs a blocking send into that channel so
+//     backpressure remains visible to slow consumers.
+//   - Single deliberate deviation from real free-go (client/events.go):
+//     runSubscriber aborts a blocked send when the subscriber's context is
+//     canceled (select { case sub.ch <- ev: case <-sub.ctx.Done(): return }),
+//     whereas free-go's listener goroutine sends unconditionally and can block
+//     forever on a stalled consumer. A fake that hangs the test suite forever
+//     is worse than dropping undelivered events during teardown, and the
+//     provider's waiter always drains its channel, making this deviation
+//     unobservable in real use.
+//   - Teardown safety: runSubscriber is the sole goroutine that ever sends on
+//     or closes sub.ch. On context cancellation it unregisters under c.mu
+//     (never nesting c.mu inside sub.mu), marks sub.closed = true and drops
+//     remaining queued items under sub.mu, and then closes sub.ch, making
+//     send-on-closed-channel panics and teardown data races impossible by
+//     construction.
+//   - Non-draining FIFO visibility (hard cap): Each subscriber's internal FIFO
+//     queue is capped at MaxSubscriberQueueSize pending events rather than
+//     growing silently or reintroducing caller-side blocking. Exceeding the cap
+//     panics immediately with an actionable message naming the subscriber ID,
+//     cap, and channel buffer size; deferred unlocks keep both sub.mu and c.mu
+//     clean if a test recovers the panic.
+const (
+	// eventChannelBufferSize matches free-go/client/events.go: make(chan types.Event, 10).
+	eventChannelBufferSize = 10
+
+	// MaxSubscriberQueueSize bounds per-subscriber pending FIFO growth so a
+	// never-draining subscriber fails loudly instead of growing memory silently.
+	MaxSubscriberQueueSize = 1024
+)
 
 type eventSubscriber struct {
+	id     int64
 	ch     chan types.Event
 	ctx    context.Context
 	filter map[string]struct{}
@@ -28,6 +72,14 @@ func (s *eventSubscriber) enqueue(ev types.Event) {
 	if s.closed {
 		s.mu.Unlock()
 		return
+	}
+	if len(s.queue) >= MaxSubscriberQueueSize {
+		id := s.id
+		s.mu.Unlock()
+		panic(fmt.Sprintf(
+			"mock.Client: event subscriber %d pending FIFO queue exceeded cap of %d events (channel buffer=%d); drain the ListenEvents channel or cancel its context",
+			id, MaxSubscriberQueueSize, eventChannelBufferSize,
+		))
 	}
 	s.queue = append(s.queue, ev)
 	s.mu.Unlock()
@@ -55,13 +107,8 @@ func (s *eventSubscriber) dequeue() (types.Event, bool) {
 }
 
 // ListenEvents subscribes to mock WebSocket events matching any of the
-// requested EventDescription filters. The returned channel uses buffer size 10
-// matching free-go/client/events.go. Each subscriber runs its own delivery
-// goroutine backed by a per-subscriber FIFO queue so API mutations enqueue and
-// return immediately (mirroring real Freebox HTTP calls, which never block on
-// WebSocket consumers) while the subscriber's goroutine performs blocking
-// delivery into the 10-slot channel and is the sole closer of that channel on
-// context cancellation.
+// requested EventDescription filters. See the package delivery contract above
+// for buffer size, ordering, cancellation, teardown, and FIFO cap semantics.
 func (c *Client) ListenEvents(ctx context.Context, events []types.EventDescription) (chan types.Event, error) {
 	if err := c.checkError(ctx, "ListenEvents"); err != nil {
 		return nil, err
@@ -73,16 +120,16 @@ func (c *Client) ListenEvents(ctx context.Context, events []types.EventDescripti
 		filter[desc.String()] = struct{}{}
 	}
 
+	c.mu.Lock()
+	c.nextSubID++
+	subID := c.nextSubID
 	sub := &eventSubscriber{
+		id:     subID,
 		ch:     make(chan types.Event, eventChannelBufferSize),
 		ctx:    ctx,
 		filter: filter,
 		notify: make(chan struct{}, 1),
 	}
-
-	c.mu.Lock()
-	c.nextSubID++
-	subID := c.nextSubID
 	c.subscribers[subID] = sub
 	c.mu.Unlock()
 
@@ -124,13 +171,8 @@ func (c *Client) runSubscriber(subID int64, sub *eventSubscriber) {
 			}
 		}
 
-		// Single deliberate deviation from the real free-go client (client/events.go):
-		// free-go's listener goroutine sends unconditionally on its 10-slot channel
-		// and can block forever on a stalled consumer, whereas the mock aborts
-		// delivery when that subscription's context is canceled. A fake that hangs
-		// the test suite forever is worse than one that drops a delivery during
-		// teardown, and the provider's waiter always drains its channel, so this
-		// deviation is unobservable in real use.
+		// Single deliberate deviation from free-go/client/events.go: abort
+		// blocked delivery when sub.ctx is canceled (see contract comment above).
 		select {
 		case sub.ch <- ev:
 		case <-sub.ctx.Done():
@@ -166,15 +208,14 @@ func (c *Client) EmitEvent(desc types.EventDescription, result any) error {
 // never delays the caller or other subscribers.
 func (c *Client) EmitRawEvent(desc types.EventDescription, event types.Event) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	c.enqueueEventLocked(desc, event)
-	c.mu.Unlock()
 }
 
 // emitEventLocked marshals result and enqueues a per-subscriber deep copy for
 // every matching active subscriber while c.mu is held (after state mutation has
-// been committed). Callers return immediately after releasing c.mu; each
-// subscriber's own goroutine performs the blocking send into its 10-slot
-// channel, preserving per-subscriber commit ordering without blocking mutations.
+// been committed).
 func (c *Client) emitEventLocked(desc types.EventDescription, result any) {
 	raw, err := json.Marshal(result)
 	if err != nil {
