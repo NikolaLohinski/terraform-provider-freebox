@@ -1157,17 +1157,85 @@ var _ = Context(`resource "freebox_remote_file" { ... }`, func() {
 			}
 
 			for _, tc := range cases {
-				By("MoveFiles: " + tc.name)
-				_, err := m.MoveFiles(ctx, tc.sources, tc.dst, freeboxTypes.FileMoveModeOverwrite)
-				Expect(err).To(MatchError(client.ErrDestinationConflict))
-				Expect(errors.Is(err, client.ErrDestinationConflict)).To(BeTrue())
-				Expect(snapshotTree(ctx, m, root)).To(Equal(before))
+				for _, moveMode := range []freeboxTypes.FileMoveMode{
+					freeboxTypes.FileMoveModeOverwrite,
+					freeboxTypes.FileMoveModeSkip,
+					freeboxTypes.FileMoveModeRecent,
+				} {
+					By("MoveFiles (" + string(moveMode) + "): " + tc.name)
+					_, err := m.MoveFiles(ctx, tc.sources, tc.dst, moveMode)
+					Expect(err).To(MatchError(client.ErrDestinationConflict))
+					Expect(errors.Is(err, client.ErrDestinationConflict)).To(BeTrue())
+					Expect(snapshotTree(ctx, m, root)).To(Equal(before))
+				}
 
-				By("CopyFiles: " + tc.name)
-				_, err = m.CopyFiles(ctx, tc.sources, tc.dst, freeboxTypes.FileCopyModeOverwrite)
-				assertDestinationConflictAPIError(err)
-				Expect(snapshotTree(ctx, m, root)).To(Equal(before))
+				for _, copyMode := range []freeboxTypes.FileCopyMode{
+					freeboxTypes.FileCopyModeOverwrite,
+					freeboxTypes.FileCopyModeSkip,
+					freeboxTypes.FileCopyModeRecent,
+				} {
+					By("CopyFiles (" + string(copyMode) + "): " + tc.name)
+					_, err := m.CopyFiles(ctx, tc.sources, tc.dst, copyMode)
+					assertDestinationConflictAPIError(err)
+					Expect(snapshotTree(ctx, m, root)).To(Equal(before))
+				}
+
+				// Non-duplicate-destination structural overlaps remain rejected even in Both mode.
+				if tc.name != "duplicate-destination" {
+					By("MoveFiles (both): " + tc.name)
+					_, err := m.MoveFiles(ctx, tc.sources, tc.dst, freeboxTypes.FileMoveModeBoth)
+					Expect(err).To(MatchError(client.ErrDestinationConflict))
+					Expect(snapshotTree(ctx, m, root)).To(Equal(before))
+
+					By("CopyFiles (both): " + tc.name)
+					_, err = m.CopyFiles(ctx, tc.sources, tc.dst, freeboxTypes.FileCopyModeBoth)
+					assertDestinationConflictAPIError(err)
+					Expect(snapshotTree(ctx, m, root)).To(Equal(before))
+				}
 			}
+		})
+
+		It("should suffix same-basename batch transfers in Both mode without losing either file", func(ctx SpecContext) {
+			m := mock.New()
+			dirA := path.Join(root, "dirA")
+			dirB := path.Join(root, "dirB")
+			srcA := path.Join(dirA, "report.txt")
+			srcB := path.Join(dirB, "report.txt")
+			Expect(m.SeedFile(srcA, []byte("from-A"), "text/plain")).To(Succeed())
+			Expect(m.SeedFile(srcB, []byte("from-B"), "text/plain")).To(Succeed())
+
+			// CopyFiles in Both mode into a fresh directory keeps both files under distinct suffixed names.
+			copyDst := path.Join(root, "copy-both-out")
+			task, err := m.CopyFiles(ctx, []string{srcA, srcB}, copyDst, freeboxTypes.FileCopyModeBoth)
+			Expect(err).To(BeNil())
+			Expect(task.State).To(Equal(freeboxTypes.FileTaskStateDone))
+			Expect(task.NumberFilesDone).To(Equal(int64(2)))
+
+			copyTree := snapshotTree(ctx, m, copyDst)
+			Expect(copyTree).To(Equal(map[string]treeNode{
+				path.Join(copyDst, "report.txt"):      {typeName: string(types.FileTypeFile), content: "from-A"},
+				path.Join(copyDst, "report_copy.txt"): {typeName: string(types.FileTypeFile), content: "from-B"},
+			}))
+
+			// MoveFiles in Both mode when destination already has report.txt keeps all three files
+			// and removes both moved sources.
+			moveDst := path.Join(root, "move-both-out")
+			Expect(m.SeedFile(path.Join(moveDst, "report.txt"), []byte("existing"), "text/plain")).To(Succeed())
+			moveTask, err := m.MoveFiles(ctx, []string{srcA, srcB}, moveDst, freeboxTypes.FileMoveModeBoth)
+			Expect(err).To(BeNil())
+			Expect(moveTask.State).To(Equal(freeboxTypes.FileTaskStateDone))
+			Expect(moveTask.NumberFilesDone).To(Equal(int64(2)))
+
+			moveTree := snapshotTree(ctx, m, moveDst)
+			Expect(moveTree).To(Equal(map[string]treeNode{
+				path.Join(moveDst, "report.txt"):        {typeName: string(types.FileTypeFile), content: "existing"},
+				path.Join(moveDst, "report_copy.txt"):   {typeName: string(types.FileTypeFile), content: "from-A"},
+				path.Join(moveDst, "report_copy_2.txt"): {typeName: string(types.FileTypeFile), content: "from-B"},
+			}))
+			_, err = m.GetFileInfo(ctx, srcA)
+			Expect(err).To(MatchError(client.ErrPathNotFound))
+			_, err = m.GetFileInfo(ctx, srcB)
+			Expect(err).To(MatchError(client.ErrPathNotFound))
 		})
 
 		It("should fail loudly when fixture seeders target a non-directory parent", func(ctx SpecContext) {

@@ -66,76 +66,69 @@ func (c *Client) CreateVirtualDisk(ctx context.Context, payload types.VirtualDis
 		return 0, client.ErrVMDiskSizeInvalid
 	}
 
-	taskID, deliveries, err := func() (int64, []eventDelivery, error) {
-		c.mu.Lock()
-		defer c.mu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
-		key := normalizeFSKey(string(payload.DiskPath))
-		if key == "" {
-			return 0, nil, &client.APIError{
-				Code:    string(types.DiskTaskErrorInternal),
-				Message: "empty disk path",
-			}
+	key := normalizeFSKey(string(payload.DiskPath))
+	if key == "" {
+		return 0, &client.APIError{
+			Code:    string(types.DiskTaskErrorInternal),
+			Message: "empty disk path",
 		}
-
-		if _, exists := c.fsEntries[key]; exists {
-			return 0, nil, &client.APIError{
-				Code:    string(types.DiskTaskErrorExists),
-				Message: "disk already exists",
-			}
-		}
-		if _, exists := c.virtualDisks[key]; exists {
-			return 0, nil, &client.APIError{
-				Code:    string(types.DiskTaskErrorExists),
-				Message: "disk already exists",
-			}
-		}
-
-		diskType := payload.DiskType
-		if diskType == "" {
-			diskType = types.QCow2Disk
-		}
-
-		var actualSize int64
-		if diskType == types.RawDisk {
-			actualSize = payload.Size
-		} else {
-			actualSize = 196_608 // Minimal qcow2 header allocation.
-		}
-
-		if err := c.writeFileLocked(key, []byte("mock-virtual-disk"), "application/octet-stream"); err != nil {
-			return 0, nil, err
-		}
-		c.virtualDisks[key] = types.VirtualDiskInfo{
-			Type:        diskType,
-			ActualSize:  actualSize,
-			VirtualSize: payload.Size,
-		}
-
-		c.nextDiskTaskID++
-		id := c.nextDiskTaskID
-		c.virtualDiskTasks[id] = types.VirtualMachineDiskTask{
-			ID:    id,
-			Type:  types.DiskTaskTypeCreate,
-			Done:  true,
-			Error: false,
-		}
-
-		d := c.prepareEventDeliveriesLocked(types.EventDescription{
-			Source: types.EventSourceVMDisk,
-			Name:   types.EventDiskTaskDone,
-		}, types.VmDiskTask{
-			ID:   int(id),
-			Type: types.DiskTaskTypeCreate,
-			Done: true,
-		})
-		return id, d, nil
-	}()
-	if err != nil {
-		return 0, err
 	}
 
-	deliverEvents(deliveries)
+	if _, exists := c.fsEntries[key]; exists {
+		return 0, &client.APIError{
+			Code:    string(types.DiskTaskErrorExists),
+			Message: "disk already exists",
+		}
+	}
+	if _, exists := c.virtualDisks[key]; exists {
+		return 0, &client.APIError{
+			Code:    string(types.DiskTaskErrorExists),
+			Message: "disk already exists",
+		}
+	}
+
+	diskType := payload.DiskType
+	if diskType == "" {
+		diskType = types.QCow2Disk
+	}
+
+	var actualSize int64
+	if diskType == types.RawDisk {
+		actualSize = payload.Size
+	} else {
+		actualSize = 196_608 // Minimal qcow2 header allocation.
+	}
+
+	if err := c.writeFileLocked(key, []byte("mock-virtual-disk"), "application/octet-stream"); err != nil {
+		return 0, err
+	}
+	c.virtualDisks[key] = types.VirtualDiskInfo{
+		Type:        diskType,
+		ActualSize:  actualSize,
+		VirtualSize: payload.Size,
+	}
+
+	c.nextDiskTaskID++
+	taskID := c.nextDiskTaskID
+	c.virtualDiskTasks[taskID] = types.VirtualMachineDiskTask{
+		ID:    taskID,
+		Type:  types.DiskTaskTypeCreate,
+		Done:  true,
+		Error: false,
+	}
+
+	c.emitEventLocked(types.EventDescription{
+		Source: types.EventSourceVMDisk,
+		Name:   types.EventDiskTaskDone,
+	}, types.VmDiskTask{
+		ID:   int(taskID),
+		Type: types.DiskTaskTypeCreate,
+		Done: true,
+	})
+
 	return taskID, nil
 }
 
@@ -151,54 +144,47 @@ func (c *Client) ResizeVirtualDisk(ctx context.Context, payload types.VirtualDis
 		return 0, client.ErrVMDiskSizeInvalid
 	}
 
-	taskID, deliveries, err := func() (int64, []eventDelivery, error) {
-		c.mu.Lock()
-		defer c.mu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
-		key := normalizeFSKey(string(payload.DiskPath))
-		disk, ok := c.virtualDisks[key]
-		if !ok {
-			return 0, nil, client.ErrPathNotFound
-		}
-
-		newVirtualSize := payload.NewSize + freeboxResizeOverheadBytes
-		if !payload.ShrinkAllow && newVirtualSize < disk.VirtualSize {
-			return 0, nil, &client.APIError{
-				Code:    string(types.DiskTaskErrorTooSmall),
-				Message: "shrinking disk requires shrink_allow",
-			}
-		}
-
-		disk.VirtualSize = newVirtualSize
-		if disk.Type == types.RawDisk {
-			disk.ActualSize = newVirtualSize
-		}
-		c.virtualDisks[key] = disk
-
-		c.nextDiskTaskID++
-		id := c.nextDiskTaskID
-		c.virtualDiskTasks[id] = types.VirtualMachineDiskTask{
-			ID:    id,
-			Type:  types.DiskTaskTypeResize,
-			Done:  true,
-			Error: false,
-		}
-
-		d := c.prepareEventDeliveriesLocked(types.EventDescription{
-			Source: types.EventSourceVMDisk,
-			Name:   types.EventDiskTaskDone,
-		}, types.VmDiskTask{
-			ID:   int(id),
-			Type: types.DiskTaskTypeResize,
-			Done: true,
-		})
-		return id, d, nil
-	}()
-	if err != nil {
-		return 0, err
+	key := normalizeFSKey(string(payload.DiskPath))
+	disk, ok := c.virtualDisks[key]
+	if !ok {
+		return 0, client.ErrPathNotFound
 	}
 
-	deliverEvents(deliveries)
+	newVirtualSize := payload.NewSize + freeboxResizeOverheadBytes
+	if !payload.ShrinkAllow && newVirtualSize < disk.VirtualSize {
+		return 0, &client.APIError{
+			Code:    string(types.DiskTaskErrorTooSmall),
+			Message: "shrinking disk requires shrink_allow",
+		}
+	}
+
+	disk.VirtualSize = newVirtualSize
+	if disk.Type == types.RawDisk {
+		disk.ActualSize = newVirtualSize
+	}
+	c.virtualDisks[key] = disk
+
+	c.nextDiskTaskID++
+	taskID := c.nextDiskTaskID
+	c.virtualDiskTasks[taskID] = types.VirtualMachineDiskTask{
+		ID:    taskID,
+		Type:  types.DiskTaskTypeResize,
+		Done:  true,
+		Error: false,
+	}
+
+	c.emitEventLocked(types.EventDescription{
+		Source: types.EventSourceVMDisk,
+		Name:   types.EventDiskTaskDone,
+	}, types.VmDiskTask{
+		ID:   int(taskID),
+		Type: types.DiskTaskTypeResize,
+		Done: true,
+	})
+
 	return taskID, nil
 }
 

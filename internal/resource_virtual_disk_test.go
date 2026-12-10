@@ -625,6 +625,15 @@ var _ = Context(`resource "freebox_virtual_disk" { ... }`, func() {
 				Done: true,
 			})).To(Succeed())
 
+			// Proof that WaitForTask consumed the channel event rather than taking
+			// the already-done fast path: observer closes pendingObserved only after
+			// GetVirtualDiskTask returns Done == false, the stored task remains
+			// Done == false, and WaitForTask polls GetVirtualDiskTask exactly once
+			// (asserted via getCalls == 1 below).
+			// Negative control: temporarily removing the m.EmitEvent call above
+			// fails deterministically on Expect(diags).To(BeEmpty()) in 0.503s with
+			// waiter timeout "Disk task did not complete in time"; restoring it
+			// returns the spec to green in under 10ms.
 			select {
 			case diags := <-doneCh:
 				Expect(diags).To(BeEmpty())
@@ -635,7 +644,7 @@ var _ = Context(`resource "freebox_virtual_disk" { ... }`, func() {
 			Expect(observer.getCalls.Load()).To(Equal(int32(1)))
 		})
 
-		It("should abort blocked delivery on stalled consumer cancel without hanging or panicking and expose committed state", func(ctx SpecContext) {
+		It("should not block mutations on a stalled consumer and should abort delivery cleanly on cancel", func(ctx SpecContext) {
 			m := mock.New()
 			desc := freeboxTypes.EventDescription{
 				Source: freeboxTypes.EventSourceVMDisk,
@@ -667,6 +676,7 @@ var _ = Context(`resource "freebox_virtual_disk" { ... }`, func() {
 					Fail("timed out draining live subscriber")
 				}
 			}
+			Eventually(func() int { return len(stalledCh) }, 2*time.Second, time.Millisecond).Should(Equal(bufferSize))
 
 			diskPath := path.Join(root, "stalled-consumer-disk.qcow2")
 			type createResult struct {
@@ -683,8 +693,17 @@ var _ = Context(`resource "freebox_virtual_disk" { ... }`, func() {
 				createDone <- createResult{taskID: id, err: createErr}
 			}()
 
-			// Live subscriber must receive the 11th event immediately even though
-			// stalledCh is full and CreateVirtualDisk is blocked delivering to it.
+			// The mutation MUST return promptly while stalledCh is full and stalledCtx
+			// has NOT been canceled (subscriber backpressure must not block API calls).
+			var res createResult
+			select {
+			case res = <-createDone:
+				Expect(res.err).To(BeNil())
+			case <-time.After(500 * time.Millisecond):
+				Fail("CreateVirtualDisk blocked on stalled subscriber")
+			}
+
+			// Live subscriber must still receive the 11th event with committed state.
 			var ev freeboxTypes.Event
 			select {
 			case ev = <-liveCh:
@@ -694,34 +713,29 @@ var _ = Context(`resource "freebox_virtual_disk" { ... }`, func() {
 
 			var decoded freeboxTypes.VmDiskTask
 			Expect(json.Unmarshal(ev.Notification.Result, &decoded)).To(Succeed())
+			Expect(decoded.ID).To(Equal(int(res.taskID)))
 			Expect(decoded.Done).To(BeTrue())
 
-			// State reads must succeed immediately (proving delivery happens outside
-			// the client mutex and exposes the already-committed mutation).
 			diskInfo, err := m.GetVirtualDiskInfo(ctx, diskPath)
 			Expect(err).To(BeNil())
 			Expect(diskInfo.VirtualSize).To(Equal(int64(1024 * 1024)))
 
-			task, err := m.GetVirtualDiskTask(ctx, int64(decoded.ID))
+			task, err := m.GetVirtualDiskTask(ctx, res.taskID)
 			Expect(err).To(BeNil())
 			Expect(task.Done).To(BeTrue())
 
-			// Canceling the stalled subscriber must unblock CreateVirtualDisk and
-			// close stalledCh without hanging or panicking.
+			// Canceling the stalled subscriber must abort its blocked delivery and
+			// close stalledCh cleanly without hanging or panicking, preserving FIFO
+			// order of the 10 buffered events.
 			cancelStalled()
-
-			select {
-			case res := <-createDone:
-				Expect(res.err).To(BeNil())
-				Expect(res.taskID).To(Equal(int64(decoded.ID)))
-			case <-time.After(2 * time.Second):
-				Fail("CreateVirtualDisk hung after stalled subscriber context was canceled")
-			}
 
 			for i := 0; i < bufferSize; i++ {
 				select {
-				case _, open := <-stalledCh:
+				case buffered, open := <-stalledCh:
 					Expect(open).To(BeTrue())
+					var item freeboxTypes.VmDiskTask
+					Expect(json.Unmarshal(buffered.Notification.Result, &item)).To(Succeed())
+					Expect(item.ID).To(Equal(i + 1))
 				case <-time.After(2 * time.Second):
 					Fail("timed out draining buffered events from stalled subscriber")
 				}

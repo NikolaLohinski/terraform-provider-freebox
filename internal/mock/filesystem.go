@@ -192,16 +192,25 @@ func (c *Client) removePathLocked(key string) {
 	}
 }
 
-func (c *Client) nextUniqueKeyLocked(dstKey string) string {
+func (c *Client) nextUniqueKeyLocked(dstKey string, reserved map[string]struct{}) string {
+	isTaken := func(k string) bool {
+		if _, exists := c.fsEntries[k]; exists {
+			return true
+		}
+		if _, isReserved := reserved[k]; isReserved {
+			return true
+		}
+		return false
+	}
 	ext := goPath.Ext(dstKey)
 	base := strings.TrimSuffix(dstKey, ext)
 	candidate := base + "_copy" + ext
-	if _, exists := c.fsEntries[candidate]; !exists {
+	if !isTaken(candidate) {
 		return candidate
 	}
 	for i := 2; ; i++ {
 		candidate = fmt.Sprintf("%s_copy_%d%s", base, i, ext)
-		if _, exists := c.fsEntries[candidate]; !exists {
+		if !isTaken(candidate) {
 			return candidate
 		}
 	}
@@ -500,7 +509,14 @@ func (c *Client) transferFiles(sources []string, destination, mode string, move 
 	// Reject any pairwise overlapping batch before applying mutations:
 	// - one source equal to or inside another source's subtree
 	// - any destination equal to or inside another source's subtree (or vice versa)
-	// - two sources resolving to the same destination or nested destinations
+	// - nested destinations (always invalid)
+	// - two sources resolving to the exact same destination path: allowed in
+	//   FileCopyModeBoth / FileMoveModeBoth ("both"), where Phase 2 suffixes
+	//   colliding entries so both survive under distinct names; rejected in
+	//   overwrite/skip/recent/default modes before any state mutation (exact
+	//   hardware behavior for intra-batch same-basename collisions in non-both
+	//   modes is UNVERIFIED against a physical Freebox).
+	allowSameDst := mode == string(types.FileCopyModeBoth)
 	for i := 0; i < len(plans); i++ {
 		for j := i + 1; j < len(plans); j++ {
 			a, b := plans[i], plans[j]
@@ -511,7 +527,11 @@ func (c *Client) transferFiles(sources []string, destination, mode string, move 
 				isSameOrDescendant(a.srcKey, b.dstKey) || isSameOrDescendant(b.srcKey, a.dstKey) {
 				return types.FileSystemTask{}, destinationConflictErr(move, "batch destination overlaps source subtree")
 			}
-			if isSameOrDescendant(a.dstKey, b.dstKey) || isSameOrDescendant(b.dstKey, a.dstKey) {
+			if a.dstKey == b.dstKey {
+				if !allowSameDst {
+					return types.FileSystemTask{}, destinationConflictErr(move, "overlapping batch destinations")
+				}
+			} else if isSameOrDescendant(a.dstKey, b.dstKey) || isSameOrDescendant(b.dstKey, a.dstKey) {
 				return types.FileSystemTask{}, destinationConflictErr(move, "overlapping batch destinations")
 			}
 		}
@@ -544,6 +564,11 @@ func (c *Client) transferFiles(sources []string, destination, mode string, move 
 		Destination:      destination,
 	}
 
+	reservedSources := make(map[string]struct{}, len(plans))
+	for _, plan := range plans {
+		reservedSources[plan.srcKey] = struct{}{}
+	}
+
 	for _, plan := range plans {
 		srcEntry := c.fsEntries[plan.srcKey]
 		dstKey := plan.dstKey
@@ -560,7 +585,7 @@ func (c *Client) transferFiles(sources []string, destination, mode string, move 
 				}
 				c.removePathLocked(dstKey)
 			case string(types.FileCopyModeBoth):
-				dstKey = c.nextUniqueKeyLocked(dstKey)
+				dstKey = c.nextUniqueKeyLocked(dstKey, reservedSources)
 			default:
 				// Overwrite mode (or empty default).
 				c.removePathLocked(dstKey)
