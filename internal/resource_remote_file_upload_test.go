@@ -2,6 +2,7 @@ package internal_test
 
 import (
 	"errors"
+	"io"
 	"path"
 	go_path "path"
 	"regexp"
@@ -11,6 +12,7 @@ import (
 	"github.com/nikolalohinski/free-go/client"
 	"github.com/nikolalohinski/free-go/types"
 	freeboxTypes "github.com/nikolalohinski/free-go/types"
+	"github.com/nikolalohinski/terraform-provider-freebox/internal/mock"
 
 	"github.com/google/uuid"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -933,6 +935,127 @@ var _ = Context(`resource "freebox_remote_file" { source_content = ... }`, func(
 					})
 				})
 			})
+		})
+	})
+	Context("upload finalization and size limits", func() {
+		It("should publish the uploaded file only on Close after exact declared size", func(ctx SpecContext) {
+			m := mock.New()
+			payload := []byte("hello-finalized-upload")
+			target := path.Join(root, "upload-finalize.txt")
+
+			writer, taskID, err := m.FileUploadStart(ctx, types.FileUploadStartActionInput{
+				Size:     len(payload),
+				Dirname:  freeboxTypes.Base64Path(root),
+				Filename: "upload-finalize.txt",
+				Force:    freeboxTypes.FileUploadStartActionForceOverwrite,
+			})
+			Expect(err).To(BeNil())
+
+			n, err := writer.Write(payload)
+			Expect(err).To(BeNil())
+			Expect(n).To(Equal(len(payload)))
+
+			// File must not be visible or finalized before Close.
+			_, err = m.GetFileInfo(ctx, target)
+			Expect(err).To(MatchError(client.ErrPathNotFound))
+
+			task, err := m.GetUploadTask(ctx, taskID)
+			Expect(err).To(BeNil())
+			Expect(task.Status).To(Equal(types.UploadTaskStatusInProgress))
+			Expect(task.Uploaded).To(Equal(int64(len(payload))))
+
+			Expect(writer.Close()).To(Succeed())
+
+			task, err = m.GetUploadTask(ctx, taskID)
+			Expect(err).To(BeNil())
+			Expect(task.Status).To(Equal(types.UploadTaskStatusDone))
+
+			got, err := m.GetFile(ctx, target)
+			Expect(err).To(BeNil())
+			content, err := io.ReadAll(got.Content)
+			Expect(err).To(BeNil())
+			Expect(content).To(Equal(payload))
+		})
+
+		It("should reject oversized writes and not publish the file", func(ctx SpecContext) {
+			m := mock.New()
+			target := path.Join(root, "upload-oversized.txt")
+
+			writer, taskID, err := m.FileUploadStart(ctx, types.FileUploadStartActionInput{
+				Size:     5,
+				Dirname:  freeboxTypes.Base64Path(root),
+				Filename: "upload-oversized.txt",
+				Force:    freeboxTypes.FileUploadStartActionForceOverwrite,
+			})
+			Expect(err).To(BeNil())
+
+			n, err := writer.Write([]byte("abc"))
+			Expect(err).To(BeNil())
+			Expect(n).To(Equal(3))
+
+			n, err = writer.Write([]byte("defg"))
+			Expect(err).To(MatchError(io.ErrShortWrite))
+			Expect(n).To(Equal(0))
+
+			task, err := m.GetUploadTask(ctx, taskID)
+			Expect(err).To(BeNil())
+			Expect(task.Status).To(Equal(types.UploadTaskStatusFailed))
+			Expect(task.Uploaded).To(Equal(int64(3)))
+
+			Expect(writer.Close()).To(Succeed())
+
+			_, err = m.GetFileInfo(ctx, target)
+			Expect(err).To(MatchError(client.ErrPathNotFound))
+		})
+
+		It("should return a wrapped WebSocketResponseError when FileUploadStart hits a non-directory ancestor", func(ctx SpecContext) {
+			m := mock.New()
+			plainFile := path.Join(root, "not-a-dir")
+			Expect(m.SeedFile(plainFile, []byte("file"), "text/plain")).To(Succeed())
+
+			_, _, err := m.FileUploadStart(ctx, types.FileUploadStartActionInput{
+				Size:     4,
+				Dirname:  freeboxTypes.Base64Path(plainFile),
+				Filename: "child.txt",
+				Force:    freeboxTypes.FileUploadStartActionForceOverwrite,
+			})
+			Expect(err).To(HaveOccurred())
+			var wsErr *types.WebSocketResponseError
+			Expect(errors.As(err, &wsErr)).To(BeTrue())
+			Expect(wsErr).To(BeAssignableToTypeOf(&types.WebSocketResponseError{}))
+			Expect(wsErr.ErrorCode).To(Equal("destination_conflict"))
+			Expect(errors.Is(err, client.ErrDestinationConflict)).To(BeFalse())
+		})
+
+		It("should reject writes after cancel and not publish on Close", func(ctx SpecContext) {
+			m := mock.New()
+			target := path.Join(root, "upload-canceled.txt")
+
+			writer, taskID, err := m.FileUploadStart(ctx, types.FileUploadStartActionInput{
+				Size:     5,
+				Dirname:  freeboxTypes.Base64Path(root),
+				Filename: "upload-canceled.txt",
+				Force:    freeboxTypes.FileUploadStartActionForceOverwrite,
+			})
+			Expect(err).To(BeNil())
+
+			n, err := writer.Write([]byte("12345"))
+			Expect(err).To(BeNil())
+			Expect(n).To(Equal(5))
+
+			Expect(m.CancelUploadTask(ctx, taskID)).To(Succeed())
+
+			_, err = writer.Write([]byte("!"))
+			Expect(err).To(MatchError("upload cancelled"))
+
+			Expect(writer.Close()).To(Succeed())
+
+			task, err := m.GetUploadTask(ctx, taskID)
+			Expect(err).To(BeNil())
+			Expect(task.Status).To(Equal(types.UploadTaskStatusCancelled))
+
+			_, err = m.GetFileInfo(ctx, target)
+			Expect(err).To(MatchError(client.ErrPathNotFound))
 		})
 	})
 })

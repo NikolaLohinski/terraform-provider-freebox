@@ -31,6 +31,9 @@ type freeboxProvider struct {
 	// provider is built and ran locally, and "test" when running acceptance
 	// testing.
 	version string
+	// client, when non-nil, is injected directly into resources and data
+	// sources during Configure instead of creating a live Freebox API client.
+	client client.Client
 }
 
 // freeboxProviderModel describes the provider data model.
@@ -77,6 +80,12 @@ func (p *freeboxProvider) Configure(ctx context.Context, req provider.ConfigureR
 	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
 
 	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	if p.client != nil {
+		resp.DataSourceData = p.client
+		resp.ResourceData = p.client
 		return
 	}
 
@@ -151,10 +160,34 @@ func (p *freeboxProvider) DataSources(ctx context.Context) []func() datasource.D
 	}
 }
 
-func NewProvider(version string) func() provider.Provider {
+// Option configures a freeboxProvider created by NewProvider.
+type Option func(*freeboxProvider)
+
+// WithClient returns an Option that injects c into every resource and data
+// source during Configure, bypassing live Freebox client initialization.
+// Intended for tests. It panics if c is nil.
+func WithClient(c client.Client) Option {
+	if c == nil {
+		panic("WithClient: client must not be nil")
+	}
+
+	return func(p *freeboxProvider) {
+		p.client = c
+	}
+}
+
+// NewProvider returns a Terraform provider constructor for the given version,
+// applying any optional functional configuration.
+func NewProvider(version string, opts ...Option) func() provider.Provider {
 	return func() provider.Provider {
-		return &freeboxProvider{
+		p := &freeboxProvider{
 			version: version,
 		}
+		for _, opt := range opts {
+			if opt != nil {
+				opt(p)
+			}
+		}
+		return p
 	}
 }

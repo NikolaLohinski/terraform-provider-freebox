@@ -74,6 +74,12 @@ var _ = Describe(`resource "freebox_remote_directory" { ... }`, func() {
 		JustBeforeEach(func(ctx SpecContext) {
 			nestedPath = go_path.Join(directoryPath, "nested", "leaf")
 
+			DeferCleanup(func(ctx SpecContext) {
+				task, err := freeboxClient.RemoveFiles(ctx, []string{directoryPath})
+				Expect(err).To(BeNil())
+				Expect(freeboxClient.DeleteFileSystemTask(ctx, task.ID)).To(Succeed())
+			})
+
 			initialConfig = providerBlock + `
 				resource "freebox_remote_directory" "` + resourceName + `" {
 					destination_path = "` + nestedPath + `"

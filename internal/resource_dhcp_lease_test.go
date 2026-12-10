@@ -10,6 +10,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/nikolalohinski/free-go/client"
+	freeboxTypes "github.com/nikolalohinski/free-go/types"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
@@ -101,7 +102,14 @@ var _ = Describe(`resource "freebox_dhcp_lease" { ... }`, func() {
 							),
 						},
 						{
-							Config: terraformConfigWithAttribute("comment", newComment)(initialConfig),
+							Config: providerBlock + `
+								resource "freebox_dhcp_lease" "` + resourceName + `" {
+									mac      = "` + mac + `"
+									ip       = "` + ip + `"
+									hostname = "` + hostname + `"
+									comment  = "` + newComment + `"
+								}
+							`,
 							ConfigPlanChecks: resource.ConfigPlanChecks{
 								PreApply: []plancheck.PlanCheck{
 									plancheck.ExpectResourceAction("freebox_dhcp_lease."+resourceName, plancheck.ResourceActionUpdate),
@@ -165,23 +173,32 @@ var _ = Describe(`resource "freebox_dhcp_lease" { ... }`, func() {
 	})
 
 	Context("import and delete", func() {
+		BeforeEach(func(ctx SpecContext) {
+			_, err := freeboxClient.CreateDHCPStaticLease(ctx, freeboxTypes.DHCPStaticLeasePayload{
+				Mac:      mac,
+				IP:       ip,
+				Hostname: hostname,
+			})
+			Expect(err).To(BeNil())
+		})
+
 		It("should import by MAC address", func(ctx SpecContext) {
 			resource.UnitTest(GinkgoT(), resource.TestCase{
 				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 				Steps: []resource.TestStep{
-					{
-						Config: initialConfig,
-					},
 					{
 						Config:             initialConfig,
 						ResourceName:       "freebox_dhcp_lease." + resourceName,
 						ImportState:        true,
 						ImportStateId:      strings.ToUpper(mac),
 						ImportStatePersist: true,
-						Check: resource.ComposeAggregateTestCheckFunc(
-							resource.TestCheckResourceAttr("freebox_dhcp_lease."+resourceName, "mac", strings.ToUpper(mac)),
-							resource.TestCheckResourceAttr("freebox_dhcp_lease."+resourceName, "ip", ip),
-						),
+						ImportStateCheck: func(states []*terraform.InstanceState) error {
+							Expect(states).To(HaveLen(1))
+							Expect(states[0].ID).To(Equal(strings.ToUpper(mac)))
+							Expect(states[0].Attributes["mac"]).To(Equal(strings.ToUpper(mac)))
+							Expect(states[0].Attributes["ip"]).To(Equal(ip))
+							return nil
+						},
 					},
 				},
 				CheckDestroy: func(s *terraform.State) error {
